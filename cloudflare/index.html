@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>APM · Agent Project Workflow</title>
+<style>
+:root{color-scheme:dark;font:16px/1.6 system-ui;background:#10151a;color:#e7edf3}
+body{max-width:53rem;margin:0 auto;padding:clamp(1rem,5vw,4rem)}
+h1{font-size:clamp(2.3rem,6vw,4.2rem);line-height:1.05;letter-spacing:-.045em;margin:.35em 0}
+h2{font-size:1.15rem;margin:2rem 0 .45rem}p{max-width:62ch;color:#b7c4d0}a{color:#91efc4}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#1a222a;border:1px solid #35434e;padding:1rem;border-radius:.55rem;color:#e7edf3}
+code{font-family:ui-monospace,Consolas,monospace}.mark{font-weight:700;color:#91efc4;letter-spacing:.07em}
+</style>
+<main>
+<div class="mark">APM</div>
+<h1>Agent Project Workflow</h1>
+<p>Give each agent a Git worktree, claim files before editing, and coordinate through a shared inbox.</p>
+<h2>PowerShell quick start</h2>
+<p>From a Git checkout with a commit, run this with WSL configured. The WSL distribution needs Git, curl, and Rust 1.89 or newer.</p>
+<pre><code>$p = wsl.exe -- mktemp
+wsl.exe -- curl -fsS https://apm.dgps.dev/install.sh -o $p
+if ($LASTEXITCODE -eq 0) { wsl.exe -- bash $p atlas }
+wsl.exe -- rm -f -- $p</code></pre>
+<p><a href="/quick-start.ps1">Download PowerShell script</a> · <a href="/install.sh">View Linux installer</a></p>
+<h2>Add APM to another repository</h2>
+<pre><code>cd /path/to/your/repo
+apm attach atlas
+apm attach nova</code></pre>
+<p><code>attach</code> initializes APM and prints the agent’s worktree path. The CLI runs in Linux or WSL. This site serves the installer.</p>
+</main>
+</html>
