@@ -3,6 +3,7 @@
 //! A checkpoint is a commit that sits outside every branch. It is built with a
 //! throwaway index, so the person's staging area is never touched.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -101,11 +102,10 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)
     Ok(paths)
 }
 
-/// What has changed in the working tree since `checkpoint`.
-pub fn changes(folder: &Path, checkpoint: &str) -> Result<Vec<Change>> {
+/// What differs between two checkpoints.
+pub fn changes(folder: &Path, before: &str, after: &str) -> Result<Vec<Change>> {
     let root = repository(folder).context("This folder is not a git repository")?;
-    let now = snapshot(&root)?;
-    changed_paths(&root, checkpoint, &now)?
+    changed_paths(&root, before, after)?
         .into_iter()
         .map(|(_, path)| {
             let diff = |flag: &str| {
@@ -116,8 +116,8 @@ pub fn changes(folder: &Path, checkpoint: &str) -> Result<Vec<Change>> {
                         "diff",
                         "--no-renames",
                         flag,
-                        checkpoint,
-                        &now,
+                        before,
+                        after,
                         "--",
                         &path,
                     ],
@@ -139,17 +139,25 @@ pub fn changes(folder: &Path, checkpoint: &str) -> Result<Vec<Change>> {
         .collect()
 }
 
-/// Puts the working tree back to how it was at `checkpoint`. A second
-/// checkpoint is kept first, so undoing can itself be recovered from.
-pub fn undo(folder: &Path, checkpoint_commit: &str) -> Result<()> {
+/// Takes back what changed between `before` and `after`. A file that has been
+/// edited again since `after` is left alone and returned by name. The current
+/// files are checkpointed first, so undoing can itself be recovered from.
+pub fn undo(folder: &Path, before: &str, after: &str) -> Result<Vec<String>> {
     let root = repository(folder).context("This folder is not a git repository")?;
     let now = checkpoint(&root, "before-undo")?.context("Couldn't save the current files")?;
-    for (status, path) in changed_paths(&root, checkpoint_commit, &now)? {
-        if status == 'A' {
+    let edited_since: HashSet<String> = changed_paths(&root, after, &now)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let mut kept = Vec::new();
+    for (status, path) in changed_paths(&root, before, after)? {
+        if edited_since.contains(&path) {
+            kept.push(path);
+        } else if status == 'A' {
             std::fs::remove_file(root.join(&path))
                 .with_context(|| format!("Couldn't remove {path}"))?;
         } else {
-            let source = format!("--source={checkpoint_commit}");
+            let source = format!("--source={before}");
             git(
                 &root,
                 &[
@@ -164,7 +172,7 @@ pub fn undo(folder: &Path, checkpoint_commit: &str) -> Result<()> {
             )?;
         }
     }
-    Ok(())
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -189,12 +197,13 @@ mod tests {
         fs::write(root.join("new.txt"), "agent\n").unwrap();
         fs::remove_file(root.join("mine.txt")).unwrap();
 
-        let changed = changes(root, &point).unwrap();
+        let after = checkpoint(root, "after").unwrap().unwrap();
+        let changed = changes(root, &point, &after).unwrap();
         let names: Vec<_> = changed.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(names, ["kept.txt", "mine.txt", "new.txt"]);
         assert_eq!((changed[0].added, changed[0].removed), (Some(1), Some(1)));
 
-        undo(root, &point).unwrap();
+        assert!(undo(root, &point, &after).unwrap().is_empty());
         assert_eq!(fs::read_to_string(root.join("kept.txt")).unwrap(), "one\n");
         assert_eq!(
             fs::read_to_string(root.join("mine.txt")).unwrap(),
@@ -202,6 +211,24 @@ mod tests {
         );
         assert!(!root.join("new.txt").exists());
         assert_eq!(git(root, &["status", "--porcelain"], None).unwrap(), before);
+    }
+
+    #[test]
+    fn undo_keeps_edits_made_after_the_run() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        git(root, &["init", "-q"], None).unwrap();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        fs::write(root.join("b.txt"), "one\n").unwrap();
+        let before = checkpoint(root, "before").unwrap().unwrap();
+        fs::write(root.join("a.txt"), "agent\n").unwrap();
+        fs::write(root.join("b.txt"), "agent\n").unwrap();
+        let after = checkpoint(root, "after").unwrap().unwrap();
+        fs::write(root.join("b.txt"), "mine\n").unwrap();
+
+        assert_eq!(undo(root, &before, &after).unwrap(), ["b.txt"]);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "mine\n");
     }
 
     #[test]
