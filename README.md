@@ -1,0 +1,25 @@
+# Switchyard
+
+A lightweight Windows desktop app for running coding tasks on Claude Code, Codex or Antigravity from one window. It is written in Rust.
+
+Switchyard starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
+
+## Status
+
+Planning. No app code yet. See [docs/plan.md](docs/plan.md).
+
+## Working on it
+
+Agents share this repo through [Agent Project Workflow](https://apm.dgps.dev) (APM). It runs on Linux or in WSL and needs Git, curl and Rust 1.89 or newer.
+
+Clone the repo inside WSL, then run this from the checkout:
+
+```sh
+curl -fsS https://apm.dgps.dev/install.sh | bash -s -- claude
+apm attach codex
+apm attach antigravity
+```
+
+Each command prints that agent's worktree path. Start the agent in that folder. Its rules are in [AGENTS.md](AGENTS.md).
+
+Claims, messages and worktrees live inside your clone's `.git` folder, so they are not pushed to GitHub. People on different machines need APM's SSH setup to share them, or can work through branches and pull requests.
