@@ -26,6 +26,8 @@ fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
         .arg("-C")
         .arg(folder)
         .args(["-c", "core.quotepath=off"])
+        // Checkpoints hold files byte for byte, so Undo keeps line endings.
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .env("GIT_AUTHOR_NAME", "Switchyard")
         .env("GIT_AUTHOR_EMAIL", "switchyard@localhost")
@@ -185,6 +187,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
         git(root, &["init", "-q"], None).unwrap();
+        // Git for Windows turns line-ending conversion on by default.
+        git(root, &["config", "core.autocrlf", "true"], None).unwrap();
         fs::write(root.join("kept.txt"), "one\n").unwrap();
         git(root, &["add", "-A"], None).unwrap();
         git(root, &["commit", "-qm", "start"], None).unwrap();
@@ -218,6 +222,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
         git(root, &["init", "-q"], None).unwrap();
+        // Git for Windows turns line-ending conversion on by default.
+        git(root, &["config", "core.autocrlf", "true"], None).unwrap();
         fs::write(root.join("a.txt"), "one\n").unwrap();
         fs::write(root.join("b.txt"), "one\n").unwrap();
         let before = checkpoint(root, "before").unwrap().unwrap();
