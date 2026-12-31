@@ -1,2 +1,0 @@
-kinetic-dhruv
-cloudflare/build-worker.py
