@@ -35,3 +35,7 @@ apm attach antigravity
 Each command prints that agent's worktree path. Start the agent in that folder. Its rules are in [AGENTS.md](AGENTS.md).
 
 Claims, messages and worktrees live inside your clone's `.git` folder, so they are not pushed to GitHub. People on different machines need APM's SSH setup to share them, or can work through branches and pull requests.
+
+## License
+
+[MIT](LICENSE). The bundled Geist fonts and Phosphor icons keep their own licenses, found next to them in `crates/app/assets`.
