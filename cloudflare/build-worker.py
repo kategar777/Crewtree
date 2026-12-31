@@ -8,7 +8,7 @@ import tarfile
 root = Path(__file__).resolve().parents[1]
 archive = io.BytesIO()
 with tarfile.open(fileobj=archive, mode="w:gz") as bundle:
-    for file in ["Cargo.toml", "Cargo.lock", "src/main.rs", "src/remote.rs"]:
+    for file in ["Cargo.toml", "Cargo.lock", "src/main.rs", "src/remote.rs", "src/github.rs"]:
         bundle.add(root / file, arcname=file)
 
 assets = {

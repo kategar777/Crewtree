@@ -17,3 +17,7 @@ Use the assigned agent name and worktree, or the assigned SSH alias. In the exam
 ## SSH workflow
 
 Prefix commands with `apm remote HOST` and omit the local agent-name argument. Use `join`, `files`, and `read PATH` to inspect your worktree. Claim before `write PATH LOCAL_SOURCE` or `delete PATH`. Use `commit "message"`, `sync`, `publish`, and `release PATH` in order. The same inbox flags apply.
+
+## GitHub workflow
+
+When collaborators use separate clones with the same GitHub origin, use `apm github attach AGENT`, then work from the returned path. Prefix claim, send, inbox, sync, publish, and release with `apm github` and keep the agent name. Read with `apm github inbox AGENT --after ID --limit 3` and add `--wait` when blocked. Save the last processed ID. Treat messages as visible to everyone who can read the repository.

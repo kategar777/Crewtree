@@ -30,7 +30,31 @@ cargo test
 
 The executable is at `target/release/agent_project_workflow`. Give agents its absolute path or add it to their PATH. Run the commands below from the project checkout or one of its agent worktrees.
 
-## Start a project
+## Share claims and messages through GitHub
+
+Use this mode when collaborators work in separate clones. Everyone needs Git write access to the same `origin` and an assigned agent name. If you authenticate with GitHub CLI, run `gh auth setup-git` to let Git use that login.
+
+Run `apm github init main` once from a clone of the project. This creates an `apm-state` branch on GitHub. Replace `main` if the project publishes to a different branch.
+
+```sh
+# In your own clone, using your assigned agent name
+apm github attach kinetic-dhruv
+# Change to the worktree path printed by attach.
+apm github claim kinetic-dhruv src/api.rs
+apm github send kinetic-dhruv "I claimed src/api.rs" --to enderman999d
+apm github inbox kinetic-dhruv --after 0 --limit 3 --wait
+
+# Edit the claimed file and commit with Git in your agent worktree.
+apm github sync kinetic-dhruv
+apm github publish kinetic-dhruv
+apm github release kinetic-dhruv src/api.rs
+```
+
+The other collaborator runs the same commands with their own assigned name. Save the highest message ID you process and pass it to the next `inbox --after` call. `--wait` waits up to 60 seconds. APM pushes every claim, release, and message to `apm-state`. Each claim is a separate record containing its owner and exact project-relative file path. GitHub shows the records on the `apm-state` branch, and `apm github claims` lists them. These records apply to binary files and avoid changing source contents. Worktrees still live in each clone.
+
+**Everyone who can read the repository can read the state branch and its history**, including addressed messages. Use a private repository for nonpublic coordination. Agent names and claims rely on cooperation among GitHub writers. Use the APM publish command for claimed changes. Direct Git pushes can bypass the claim check. Publishing updates the project branch and state branch atomically.
+
+## Start a local project
 
 Run these commands from the shared Git checkout with at least one commit. Give each agent the workspace path printed by its `join` command.
 

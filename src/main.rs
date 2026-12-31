@@ -1,3 +1,4 @@
+mod github;
 mod remote;
 
 use std::{
@@ -28,6 +29,7 @@ const HELP: &str = "Agent Project Workflow
   inbox AGENT [--after ID | --resume [--ack ID]] [--limit COUNT] [--wait [--timeout SECONDS]]
   inbox AGENT --ack ID
   chat AGENT [--to AGENT]
+  github COMMAND [ARGS...]
   remote HOST COMMAND [ARGS...]
   serve REPOSITORY AGENT";
 
@@ -589,6 +591,9 @@ fn chat(state: &str, agent: &str, peer: &str) -> Outcome<()> {
 }
 
 fn run(args: &[&str]) -> Outcome<()> {
+    if let Some(result) = github::dispatch(args) {
+        return result;
+    }
     if let Some(result) = remote::dispatch(args) {
         return result;
     }
