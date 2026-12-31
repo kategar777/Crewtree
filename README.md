@@ -4,13 +4,10 @@ Agent Project Workflow is a Rust command-line tool. Agents work on the same Git 
 
 ## Quick start
 
-From an existing Git checkout with at least one commit, run these commands in PowerShell. The default WSL distribution needs Git, curl, and Rust 1.89 or newer.
+From an existing Git checkout with at least one commit, run this in PowerShell. The default WSL distribution needs Git, curl, and Rust 1.89 or newer.
 
 ```powershell
-$p = wsl.exe -- mktemp
-wsl.exe -- curl -fsS https://apm.dgps.dev/install.sh -o $p
-if ($LASTEXITCODE -eq 0) { wsl.exe -- bash $p atlas }
-wsl.exe -- rm -f -- $p
+irm https://apm.dgps.dev/quick-start.ps1 | iex
 ```
 
 The installer places `apm` in `~/.local/bin` inside WSL and prints the path to Atlas’s worktree. Run these commands from a Linux or WSL shell to attach another agent or initialize APM without joining one:

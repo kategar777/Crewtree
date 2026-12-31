@@ -1,23 +1,23 @@
 param(
     [ValidatePattern('^[a-z0-9][a-z0-9_-]{0,47}$')]
-    [string]$Agent
+    [string]$Agent = 'atlas'
 )
 
-$ErrorActionPreference = 'Stop'
-$installer = wsl.exe -- mktemp
-if ($LASTEXITCODE -ne 0 -or -not $installer) {
-    throw 'Open a working WSL distribution and install Git, Rust 1.89+, and curl in it.'
-}
-$installer = $installer.Trim()
-try {
-    wsl.exe -- curl -fsS https://apm.dgps.dev/install.sh -o $installer
-    if ($LASTEXITCODE -ne 0) { throw 'Could not download the APM installer.' }
-    if ($Agent) {
-        wsl.exe -- bash $installer $Agent
-    } else {
-        wsl.exe -- bash $installer
+& {
+    param([string]$Name)
+
+    $ErrorActionPreference = 'Stop'
+    $installer = wsl.exe -- mktemp
+    if ($LASTEXITCODE -ne 0 -or -not $installer) {
+        throw 'Open a working WSL distribution and install Git, Rust 1.89+, and curl in it.'
     }
-    if ($LASTEXITCODE -ne 0) { throw 'APM quick start failed in WSL.' }
-} finally {
-    wsl.exe -- rm -f -- $installer
-}
+    $installer = $installer.Trim()
+    try {
+        wsl.exe -- curl -fsS https://apm.dgps.dev/install.sh -o $installer
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download the APM installer.' }
+        wsl.exe -- bash $installer $Name
+        if ($LASTEXITCODE -ne 0) { throw 'APM quick start failed in WSL.' }
+    } finally {
+        wsl.exe -- rm -f -- $installer
+    }
+} $Agent
