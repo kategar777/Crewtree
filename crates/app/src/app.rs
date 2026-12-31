@@ -1,21 +1,25 @@
 //! The window's state and what each action does. Drawing is in `views`.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use gpui_kit::App as App_;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
+use switchyard_core::activity::{self, Task};
 use switchyard_core::agent::{
-    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, RunRequest,
-    Totals,
+    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model,
+    RunRequest, SlashCommand, Totals,
 };
 use switchyard_core::claude::Claude;
 use switchyard_core::git::{self, Change};
 use switchyard_core::process;
 use switchyard_core::store::{Chat, Project, RunRecord, Store, now};
 use switchyard_core::transcript::{self, Block};
+use switchyard_core::workspace;
+use tokio::sync::mpsc::UnboundedSender;
 
 pub fn open_store() -> Result<Store> {
     let folder = match std::env::var_os("SWITCHYARD_DATA") {
@@ -28,15 +32,43 @@ pub fn open_store() -> Result<Store> {
     Store::open(&folder.join("history.db"))
 }
 
+/// A CLI process kept for the next message, so it starts answering sooner.
+struct Live {
+    generation: u64,
+    /// `None` until the first message from the new-chat screen.
+    chat: Option<i64>,
+    project: i64,
+    mode: Approvals,
+    model: Option<String>,
+    prompts: UnboundedSender<String>,
+    cancel: Cancel,
+    checkpoint: Option<String>,
+}
+
 pub struct Running {
     pub chat: i64,
-    pub cancel: Cancel,
     pub approvals: Vec<ApprovalRequest>,
     pub started: Instant,
     started_at: i64,
     task: String,
     model: String,
     checkpoint: Option<String>,
+    /// Whether the CLI has been given the message.
+    sent: bool,
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Panel {
+    Changes,
+    Activity,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Menu {
+    Folders,
+    Models,
+    Commands,
 }
 
 pub struct App {
@@ -50,9 +82,20 @@ pub struct App {
     pub project: Option<i64>,
     pub blocks: Vec<Block>,
     pub running: Option<Running>,
+    live: Option<Live>,
+    generation: u64,
     pub approval_mode: Approvals,
+    /// `None` for the CLI's own default.
+    pub model: Option<String>,
+    pub commands: Vec<SlashCommand>,
+    pub models: Vec<Model>,
+    /// Per chat: the commands and subagents it has run since the app opened.
+    pub tasks: HashMap<i64, Vec<Task>>,
+    /// Steps and tasks showing their details.
+    pub expanded: HashSet<String>,
+    pub menu: Option<Menu>,
     pub sidebar: bool,
-    pub changes_open: bool,
+    pub panel: Option<Panel>,
     /// Per chat: the files the last run changed.
     pub changes: HashMap<i64, Vec<Change>>,
     pub error: Option<String>,
@@ -72,16 +115,21 @@ impl App {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder("Describe a task")
+                .placeholder("Describe a task, or type / for commands")
         });
-        let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.send(window, cx);
-            }
+        let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+            // The command list follows what is typed.
+            InputEvent::Change => cx.notify(),
+            _ => {}
         });
         // Give the CLI a moment to stop before the program ends.
         let quit = cx.on_app_quit(|this, cx| {
-            let stopping = this.running.as_ref().map(|running| running.cancel.clone());
+            let stopping = this
+                .running
+                .as_ref()
+                .and(this.live.as_ref())
+                .map(|live| live.cancel.clone());
             if let Some(cancel) = &stopping {
                 cancel.cancel();
             }
@@ -101,9 +149,17 @@ impl App {
             project: None,
             blocks: Vec::new(),
             running: None,
+            live: None,
+            generation: 0,
             approval_mode: Approvals::default(),
+            model: None,
+            commands: Vec::new(),
+            models: Vec::new(),
+            tasks: HashMap::new(),
+            expanded: HashSet::new(),
+            menu: None,
             sidebar: true,
-            changes_open: false,
+            panel: None,
             changes: HashMap::new(),
             error: None,
             input,
@@ -115,7 +171,55 @@ impl App {
         if let Ok(Some(name)) = app.store.setting("approvals") {
             app.approval_mode = Approvals::from_name(&name).unwrap_or_default();
         }
+        if let Ok(Some(model)) = app.store.setting("model") {
+            app.model = Some(model).filter(|model| !model.is_empty());
+        }
+        app.warm(cx);
+        // Keeps the elapsed times in the activity list moving.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.running.is_some() || this.background_work() {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         app
+    }
+
+    /// The folder of the project on screen.
+    fn folder(&self) -> Option<PathBuf> {
+        self.project_of(self.project).map(|p| p.path.clone())
+    }
+
+    pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folder() {
+            cx.open_with_system(&folder);
+        }
+    }
+
+    pub fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder() else { return };
+        let mut shell = terminal(&folder);
+        let opened = shell.spawn().context("Couldn't open a terminal");
+        self.report(opened);
+        cx.notify();
+    }
+
+    pub fn copy_reply(&mut self, cx: &mut Context<Self>) {
+        let reply = self.blocks.iter().rev().find_map(|block| match block {
+            Block::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        if let Some(reply) = reply {
+            cx.write_to_clipboard(ClipboardItem::new_string(reply));
+        }
     }
 
     fn reload(&mut self) {
@@ -155,15 +259,33 @@ impl App {
     pub fn new_chat(&mut self, project: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         self.current = None;
         self.blocks.clear();
-        self.changes_open = false;
-        self.project = project.or(self.project);
+        self.panel = None;
+        self.menu = None;
+        // A made folder belongs to its own chat, so a new chat gets a new one.
+        let previous = self
+            .project_of(self.project)
+            .filter(|p| !is_workspace(&p.path))
+            .map(|p| p.id);
+        self.project = project.or(previous);
         self.input.update(cx, |input, cx| input.focus(window, cx));
+        self.warm(cx);
+        cx.notify();
+    }
+
+    /// Picks the folder for a new chat. `None` makes one when the chat starts.
+    pub fn choose_project(&mut self, project: Option<i64>, cx: &mut Context<Self>) {
+        self.current = None;
+        self.blocks.clear();
+        self.project = project;
+        self.menu = None;
+        self.warm(cx);
         cx.notify();
     }
 
     pub fn open_chat(&mut self, id: i64, cx: &mut Context<Self>) {
         // The running chat's newest blocks are only in memory, so keep them.
         self.save_open_chat();
+        self.menu = None;
         match self.store.transcript(id) {
             Ok(blocks) => {
                 self.blocks = blocks;
@@ -175,6 +297,7 @@ impl App {
                 {
                     self.read_changes(id, folder, before, after, cx);
                 }
+                self.warm(cx);
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
@@ -241,7 +364,155 @@ impl App {
             .store
             .set_setting("approvals", self.approval_mode.name());
         self.report(saved);
+        self.warm(cx);
         cx.notify();
+    }
+
+    pub fn choose_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        let saved = self
+            .store
+            .set_setting("model", model.as_deref().unwrap_or_default());
+        self.report(saved);
+        self.model = model;
+        self.menu = None;
+        self.warm(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu = (self.menu != Some(menu)).then_some(menu);
+        cx.notify();
+    }
+
+    pub fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.panel = (self.panel != Some(panel)).then_some(panel);
+        cx.notify();
+    }
+
+    pub fn toggle_expanded(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.expanded.remove(id) {
+            self.expanded.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// The commands the list above the message box offers.
+    pub fn suggestions(&self, cx: &App_) -> Vec<SlashCommand> {
+        let value = self.input.read(cx).value();
+        let typed = value
+            .strip_prefix('/')
+            .filter(|rest| !rest.contains(char::is_whitespace));
+        let Some(wanted) = typed.or((self.menu == Some(Menu::Commands)).then_some("")) else {
+            return Vec::new();
+        };
+        let wanted = wanted.to_lowercase();
+        let mut found: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|command| command.name.to_lowercase().contains(&wanted))
+            .cloned()
+            .collect();
+        found.sort_by_key(|command| !command.name.to_lowercase().starts_with(&wanted));
+        found
+    }
+
+    pub fn pick_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = format!("/{name} ");
+        self.menu = None;
+        self.input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Whether the kept process still has background work going.
+    fn background_work(&self) -> bool {
+        self.live
+            .as_ref()
+            .and_then(|live| live.chat)
+            .and_then(|chat| self.tasks.get(&chat))
+            .is_some_and(|tasks| tasks.iter().any(|t| t.background && t.ok.is_none()))
+    }
+
+    fn live_fits(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| {
+            !live.prompts.is_closed()
+                && live.chat == self.current
+                && Some(live.project) == self.project
+                && live.mode == self.approval_mode
+                && live.model == self.model
+        })
+    }
+
+    /// Starts the CLI for what is on screen before anything is sent.
+    fn warm(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_none() && !self.live_fits() && !self.background_work() {
+            self.start_live(cx);
+        }
+    }
+
+    fn drop_live(&mut self) {
+        if let Some(live) = self.live.take()
+            && let Some(tasks) = live.chat.and_then(|chat| self.tasks.get_mut(&chat))
+        {
+            activity::stop(tasks);
+        }
+    }
+
+    fn start_live(&mut self, cx: &mut Context<Self>) {
+        self.drop_live();
+        let Some(project) = self.project_of(self.project).cloned() else {
+            return;
+        };
+        let Some(program) = process::find_program("claude") else {
+            return;
+        };
+        let request = RunRequest {
+            cwd: project.path,
+            prompt: String::new(),
+            session_id: self.chat().and_then(|chat| chat.session_id.clone()),
+            approvals: self.approval_mode,
+            model: self.model.clone(),
+        };
+        let started = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|helper| {
+                let _inside = self.runtime.enter();
+                Claude {
+                    program,
+                    helper,
+                    env: Vec::new(),
+                }
+                .start(request)
+            });
+        let Some(mut run) = self.report(started) else {
+            return;
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        self.live = Some(Live {
+            generation,
+            chat: self.current,
+            project: project.id,
+            mode: self.approval_mode,
+            model: self.model.clone(),
+            prompts: run.prompts,
+            cancel: run.cancel,
+            checkpoint: None,
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = run.events.recv().await {
+                if this
+                    .update(cx, |this, cx| this.on_event(generation, event, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| this.on_closed(generation, cx));
+        })
+        .detach();
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,17 +520,24 @@ impl App {
         if prompt.is_empty() || self.running.is_some() {
             return;
         }
-        let Some(project) = self.project_of(self.project).cloned() else {
-            self.error = Some("Add a project folder first.".into());
-            cx.notify();
-            return;
-        };
-        let Some(program) = process::find_program("claude") else {
+        if process::find_program("claude").is_none() {
             self.error = Some("Claude Code isn't installed, or isn't on your PATH.".into());
             cx.notify();
             return;
-        };
+        }
         self.error = None;
+        self.menu = None;
+        if self.project_of(self.project).is_none() && !self.make_workspace(&prompt) {
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project_of(self.project).cloned() else {
+            return;
+        };
+        let new = self.current.is_none();
+        if !self.live_fits() {
+            self.start_live(cx);
+        }
         let id = match self.current {
             Some(id) => id,
             None => {
@@ -278,6 +556,13 @@ impl App {
                 id
             }
         };
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        if new {
+            live.chat = Some(id);
+        }
+        let generation = live.generation;
         self.blocks.push(Block::User {
             text: prompt.clone(),
         });
@@ -285,93 +570,120 @@ impl App {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.scroll.scroll_to_bottom();
-
-        let cancel = Cancel::default();
-        self.running = Some(Running {
-            chat: id,
-            cancel: cancel.clone(),
-            approvals: Vec::new(),
-            started: Instant::now(),
-            started_at: now(),
-            task: prompt.clone(),
-            model: String::new(),
-            checkpoint: None,
-        });
-        let request = RunRequest {
-            cwd: project.path.clone(),
-            prompt,
-            session_id: self.chat().and_then(|chat| chat.session_id.clone()),
-            approvals: self.approval_mode,
-        };
-        cx.spawn(async move |this, cx| Self::drive(this, cx, program, request, id, cancel).await)
-            .detach();
+        self.running = Some(self.turn(id, prompt.clone(), None, false));
+        cx.spawn(async move |this, cx| {
+            let folder = project.path;
+            let checkpoint = cx
+                .background_executor()
+                .spawn(async move { git::checkpoint(&folder, &format!("chat-{id}")) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.deliver(generation, prompt, checkpoint, cx)
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    async fn drive(
-        this: WeakEntity<Self>,
-        cx: &mut AsyncApp,
-        program: PathBuf,
-        request: RunRequest,
-        chat: i64,
-        cancel: Cancel,
-    ) {
-        let folder = request.cwd.clone();
-        let checkpoint = cx
-            .background_executor()
-            .spawn(async move { git::checkpoint(&folder, &format!("chat-{chat}")) })
-            .await;
-        let started = this.update(cx, |this, _| {
-            // Without a checkpoint there is no undo, so don't run at all.
-            let checkpoint = checkpoint.context("Couldn't take a git checkpoint")?;
-            if let Some(running) = &mut this.running {
-                running.checkpoint = checkpoint;
-            }
-            let claude = Claude {
-                program,
-                helper: std::env::current_exe()?,
-                env: Vec::new(),
-            };
-            let _inside = this.runtime.enter();
-            claude.start(request)
-        });
-        let mut run = match started {
-            Ok(Ok(run)) => run,
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.finish(failure(format!("{error:#}")), cx)
-                });
-                return;
-            }
-            Err(_) => return,
-        };
-        let inner = run.cancel.clone();
-        let forward = cx.background_executor().spawn(async move {
-            cancel.cancelled().await;
-            inner.cancel();
-        });
-        while let Some(event) = run.events.recv().await {
-            let done = matches!(event, AgentEvent::Finished(_));
-            if this
-                .update(cx, |this, cx| this.on_event(event, cx))
-                .is_err()
-                || done
-            {
-                break;
-            }
+    fn turn(&self, chat: i64, task: String, checkpoint: Option<String>, sent: bool) -> Running {
+        Running {
+            chat,
+            approvals: Vec::new(),
+            started: Instant::now(),
+            started_at: now(),
+            task,
+            model: String::new(),
+            checkpoint,
+            sent,
+            cancelled: false,
         }
-        drop(forward);
     }
 
-    fn on_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
-        let Some(running) = &mut self.running else {
+    /// Hands the message over once the checkpoint is taken.
+    fn deliver(
+        &mut self,
+        generation: u64,
+        prompt: String,
+        checkpoint: Result<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(running), Some(live)) = (&mut self.running, &mut self.live) else {
             return;
         };
-        let id = running.chat;
+        if live.generation != generation || running.sent {
+            return;
+        }
+        match checkpoint.context("Couldn't take a git checkpoint") {
+            Ok(commit) => {
+                running.checkpoint.clone_from(&commit);
+                running.sent = true;
+                live.checkpoint = commit;
+                if live.prompts.send(prompt).is_err() {
+                    self.drop_live();
+                    self.finish(failure("Claude Code stopped. Try again.".into()), cx);
+                }
+            }
+            // Without a checkpoint there is no undo, so don't run at all.
+            Err(error) => self.finish(failure(format!("{error:#}")), cx),
+        }
+    }
+
+    /// Makes and opens a folder for a chat started without one.
+    fn make_workspace(&mut self, prompt: &str) -> bool {
+        let base = workspaces().context("There is no home folder to make a workspace in");
+        let added = base
+            .and_then(|base| workspace::create(&base, prompt))
+            .and_then(|folder| self.store.add_project(&folder));
+        let Some(project) = self.report(added) else {
+            return false;
+        };
+        self.reload();
+        self.project = Some(project.id);
+        true
+    }
+
+    fn on_event(&mut self, generation: u64, event: AgentEvent, cx: &mut Context<Self>) {
+        let Some(live) = self.live.as_ref().filter(|l| l.generation == generation) else {
+            return;
+        };
+        let (chat, checkpoint) = (live.chat, live.checkpoint.clone());
+        if let AgentEvent::Catalog { commands, models } = event {
+            self.commands = commands;
+            self.models = models;
+            cx.notify();
+            return;
+        }
+        let Some(id) = chat else {
+            // Nothing has been sent, so a failure here has no chat to show it in.
+            if let AgentEvent::Finished(finished) = event {
+                self.error = Some(finished.error);
+                cx.notify();
+            }
+            return;
+        };
+        activity::apply(self.tasks.entry(id).or_default(), &event);
+        // Claude starts a turn by itself when a background task ends.
+        if self.running.is_none()
+            && matches!(
+                event,
+                AgentEvent::TextDelta(_)
+                    | AgentEvent::TextDone(_)
+                    | AgentEvent::StepStarted { .. }
+                    | AgentEvent::Approval(_)
+            )
+        {
+            self.running = Some(self.turn(id, "Background follow-up".into(), checkpoint, true));
+        }
         match event {
-            AgentEvent::Approval(request) => running.approvals.push(request),
+            AgentEvent::Approval(request) => {
+                if let Some(running) = &mut self.running {
+                    running.approvals.push(request);
+                }
+            }
             AgentEvent::Started { session_id, model } => {
-                running.model = model;
+                if let Some(running) = &mut self.running {
+                    running.model = model;
+                }
                 if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) {
                     chat.session_id = Some(session_id);
                 }
@@ -396,6 +708,27 @@ impl App {
         cx.notify();
     }
 
+    /// The process behind `generation` has gone.
+    fn on_closed(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self
+            .live
+            .as_ref()
+            .is_none_or(|l| l.generation != generation)
+        {
+            return;
+        }
+        self.drop_live();
+        if let Some(running) = &self.running {
+            let why = if running.cancelled {
+                "Cancelled"
+            } else {
+                "Claude Code stopped without a result"
+            };
+            self.finish(failure(why.into()), cx);
+        }
+        cx.notify();
+    }
+
     fn finish(&mut self, finished: Finished, cx: &mut Context<Self>) {
         let Some(running) = self.running.take() else {
             return;
@@ -415,10 +748,8 @@ impl App {
             text: format!("Worked for {}", duration(elapsed)),
             error: false,
         });
-        let usage = finished
-            .session_totals
-            .map(|totals| totals.since(chat.totals));
-        let totals: Totals = finished.session_totals.unwrap_or(chat.totals);
+        let usage = finished.usage;
+        let totals: Totals = usage.map_or(chat.totals, |used| chat.totals.plus(used));
         let saved = self
             .store
             .save_chat(id, chat.session_id.as_deref(), totals, &blocks)
@@ -529,7 +860,7 @@ impl App {
             let _ = this.update(cx, |this, cx| {
                 if let Some(kept) = this.report(undone) {
                     this.changes.remove(&chat.id);
-                    this.changes_open = false;
+                    this.panel = None;
                     let saved = this
                         .store
                         .set_setting(&format!("checkpoint:{}", chat.id), "");
@@ -567,17 +898,65 @@ impl App {
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(running) = &mut self.running {
             running.approvals.clear();
-            running.cancel.cancel();
+            running.cancelled = true;
+            if running.sent {
+                if let Some(live) = &self.live {
+                    live.cancel.cancel();
+                }
+            } else {
+                self.drop_live();
+                self.finish(failure("Cancelled".into()), cx);
+            }
         }
         cx.notify();
     }
+}
+
+/// The command that opens a terminal window in `folder`.
+#[cfg(windows)]
+fn terminal(folder: &Path) -> std::process::Command {
+    let mut shell = std::process::Command::new("powershell");
+    shell.current_dir(folder);
+    std::os::windows::process::CommandExt::creation_flags(&mut shell, 0x10); // its own console
+    shell
+}
+
+#[cfg(target_os = "macos")]
+fn terminal(folder: &Path) -> std::process::Command {
+    let mut open = std::process::Command::new("open");
+    open.args(["-a", "Terminal"]).arg(folder);
+    open
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn terminal(folder: &Path) -> std::process::Command {
+    let mut shell = std::process::Command::new("x-terminal-emulator");
+    shell.current_dir(folder);
+    shell
+}
+
+/// Where folders are made for chats started without one.
+fn workspaces() -> Option<PathBuf> {
+    directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Switchyard"))
+}
+
+/// Whether Switchyard made this folder. Earlier builds used Documents.
+pub fn is_workspace(folder: &Path) -> bool {
+    let earlier = directories::UserDirs::new().and_then(|dirs| {
+        dirs.document_dir()
+            .map(|d| d.join("Claude").join("Switchyard"))
+    });
+    [workspaces(), earlier]
+        .into_iter()
+        .flatten()
+        .any(|base| folder.starts_with(base))
 }
 
 fn failure(error: String) -> Finished {
     Finished {
         ok: false,
         error,
-        session_totals: None,
+        usage: None,
     }
 }
 

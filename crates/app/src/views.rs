@@ -8,12 +8,18 @@ use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, SharedString, Stateful,
     Window, div, px, svg,
 };
+use switchyard_core::activity::Task;
 use switchyard_core::agent::StepKind;
 use switchyard_core::store::{Chat, now};
 use switchyard_core::transcript::Block;
 
-use crate::app::App;
+use crate::anim;
+use chrono::{DateTime, Local};
+
+use crate::app::{App, Menu, Panel, duration, is_workspace};
 use crate::palette as color;
+
+type Click = Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>;
 
 fn icon(name: &str, size: f32, tint: Hsla) -> impl IntoElement + use<> {
     svg()
@@ -50,6 +56,19 @@ fn clickable(
             cx.stop_propagation();
             click(this, window, cx);
         }))
+}
+
+/// "Today", "Yesterday" or the date, in local time.
+fn day_name(then: i64) -> String {
+    let Some(date) = DateTime::from_timestamp(then, 0) else {
+        return "Earlier".to_owned();
+    };
+    let date = date.with_timezone(&Local).date_naive();
+    match (Local::now().date_naive() - date).num_days() {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => date.format("%e %B %Y").to_string().trim().to_owned(),
+    }
 }
 
 fn age(then: i64) -> String {
@@ -96,7 +115,12 @@ impl Render for App {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .when(self.sidebar, |row| row.child(self.sidebar_view(cx)))
+                    .child(anim::slide(
+                        "sidebar",
+                        self.sidebar,
+                        272.,
+                        self.sidebar_view(cx),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -111,8 +135,19 @@ impl Render for App {
                             .bg(color::panel())
                             .overflow_hidden()
                             .child(self.chat_view(cx))
-                            .when(self.changes_open, |panel| {
-                                panel.child(self.changes_view(cx))
+                            .when_some(self.panel, |row, panel| match panel {
+                                Panel::Changes => row.child(anim::slide(
+                                    "changes",
+                                    true,
+                                    440.,
+                                    self.changes_view(cx),
+                                )),
+                                Panel::Activity => row.child(anim::slide(
+                                    "activity",
+                                    true,
+                                    440.,
+                                    self.activity_view(cx),
+                                )),
                             }),
                     ),
             )
@@ -129,7 +164,9 @@ impl App {
             .flex()
             .flex_col()
             .gap_px();
-        for project in &self.projects {
+        let (made, opened): (Vec<_>, Vec<_>) =
+            self.projects.iter().partition(|p| is_workspace(&p.path));
+        for project in opened {
             let id = project.id;
             list = list.child(
                 div()
@@ -152,6 +189,28 @@ impl App {
             for chat in self.chats.iter().filter(|chat| chat.project_id == id) {
                 list = list.child(self.chat_row(chat, cx));
             }
+        }
+        // Chats in made folders are listed by day. They are already newest first.
+        let mut day = String::new();
+        for chat in &self.chats {
+            if !made.iter().any(|p| p.id == chat.project_id) {
+                continue;
+            }
+            let heading = day_name(chat.updated_at);
+            if heading != day {
+                day.clone_from(&heading);
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .mt_3()
+                        .mb_1()
+                        .text_size(px(12.))
+                        .text_color(color::faint())
+                        .child(heading),
+                );
+            }
+            list = list.child(self.chat_row(chat, cx));
         }
         if self.projects.is_empty() {
             list = list.child(
@@ -224,15 +283,15 @@ impl App {
         .child(if waiting {
             icon("circle-fill", 8., color::wait()).into_any_element()
         } else {
-            div()
-                .text_size(px(12.))
-                .text_color(color::faint())
-                .child(if working {
-                    "working".to_owned()
-                } else {
-                    age(chat.updated_at)
-                })
-                .into_any_element()
+            if working {
+                anim::spinner(format!("chat-busy-{id}"), 13., color::claude()).into_any_element()
+            } else {
+                div()
+                    .text_size(px(12.))
+                    .text_color(color::faint())
+                    .child(age(chat.updated_at))
+                    .into_any_element()
+            }
         })
     }
 
@@ -263,7 +322,7 @@ impl App {
         let Some(chat) = self.chat() else {
             let heading = match self.project_of(self.project) {
                 Some(project) => format!("What should change in {}?", project.name()),
-                None => "Add a project folder to start".to_owned(),
+                None => "What are we working on?".to_owned(),
             };
             return view
                 .justify_center()
@@ -294,23 +353,20 @@ impl App {
                     .font_weight(FontWeight::MEDIUM)
                     .child(chat.title.clone()),
             )
-            .child(
-                button("toggle-changes", cx, |this, _, cx| {
-                    this.changes_open = !this.changes_open;
-                    cx.notify();
-                })
-                .h(px(30.))
-                .px_2()
-                .when(self.changes_open, |toggle| toggle.bg(color::sel()))
-                .child(icon("git-diff", 16., color::soft()))
-                .child("Changes"),
-            );
+            .child(self.header_tools(cx));
         let mut thread = column().flex().flex_col().gap_3().py_4().text_size(px(15.));
         for (index, block) in self.blocks.iter().enumerate() {
-            thread = thread.child(block_view(index, block, self.running_here().is_some()));
+            thread = thread.child(anim::appear(
+                format!("block-{}-{index}", chat.id),
+                self.block_view(index, block, cx),
+            ));
         }
+        thread = thread.children(self.status_view());
         if let Some(count) = changed {
-            thread = thread.child(self.changes_card(count, cx));
+            thread = thread.child(anim::appear(
+                format!("changed-{}", chat.id),
+                self.changes_card(count, cx),
+            ));
         }
         view.child(header)
             .child(
@@ -334,7 +390,12 @@ impl App {
             .map(|request| (request.verb.clone(), request.subject.clone()));
         let project = self
             .project_of(self.project)
-            .map_or_else(|| "No folder".to_owned(), |project| project.name());
+            .map_or_else(|| "New folder".to_owned(), |project| project.name());
+        let model = self
+            .model
+            .as_ref()
+            .and_then(|value| self.models.iter().find(|m| &m.value == value))
+            .map_or_else(|| "Default model".to_owned(), |m| m.name.clone());
         let busy_here = self.running_here().is_some();
         let busy_elsewhere = self.running.is_some() && !busy_here;
         let send = if busy_here {
@@ -361,8 +422,15 @@ impl App {
         div()
             .flex()
             .flex_col()
+            .children(
+                self.menus(cx)
+                    .map(|menu| anim::appear(format!("menu-{}", self.menu_key()), menu)),
+            )
             .when_some(approval, |stack, (verb, subject)| {
-                stack.child(self.approval_bar(verb, subject, project.clone(), cx))
+                stack.child(anim::appear(
+                    format!("approval-{subject}"),
+                    self.approval_bar(verb, subject.clone(), project.clone(), cx),
+                ))
             })
             .child(
                 div()
@@ -386,7 +454,15 @@ impl App {
                             .items_center()
                             .gap_2()
                             .text_color(color::soft())
-                            .child(div().px_2().child(project))
+                            .child(
+                                button("folder", cx, |this, _, cx| {
+                                    this.toggle_menu(Menu::Folders, cx)
+                                })
+                                .h(px(30.))
+                                .px_2()
+                                .child(icon("folder", 16., color::soft()))
+                                .child(project.clone()),
+                            )
                             .child(
                                 button("approvals", cx, |this, _, cx| this.cycle_approvals(cx))
                                     .h(px(30.))
@@ -394,16 +470,578 @@ impl App {
                                     .child(icon("shield-check", 16., color::soft()))
                                     .child(self.approval_mode.name()),
                             )
+                            .child(
+                                button("commands", cx, |this, _, cx| {
+                                    this.toggle_menu(Menu::Commands, cx)
+                                })
+                                .h(px(30.))
+                                .px_2()
+                                .child(icon("command", 16., color::soft()))
+                                .child("Commands"),
+                            )
                             .child(div().flex_1())
                             .child(icon("circle-fill", 9., color::claude()))
-                            .child(div().pr_1().child(if busy_elsewhere {
-                                "Busy in another chat"
+                            .child(if busy_elsewhere {
+                                div()
+                                    .pr_1()
+                                    .child("Busy in another chat")
+                                    .into_any_element()
                             } else {
-                                "Claude Code"
-                            }))
+                                button("model", cx, |this, _, cx| {
+                                    this.toggle_menu(Menu::Models, cx)
+                                })
+                                .h(px(30.))
+                                .px_2()
+                                .child(icon("cpu", 16., color::soft()))
+                                .child(model)
+                                .into_any_element()
+                            })
                             .child(send),
                     ),
             )
+    }
+
+    /// Changes when another menu opens, so that it animates in too.
+    fn menu_key(&self) -> u8 {
+        match self.menu {
+            Some(Menu::Folders) => 1,
+            Some(Menu::Models) => 2,
+            _ => 0,
+        }
+    }
+
+    fn header_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let busy = self
+            .current
+            .and_then(|chat| self.tasks.get(&chat))
+            .map_or(0, |tasks| tasks.iter().filter(|t| t.ok.is_none()).count());
+        let tool = |id: &'static str,
+                    name: &'static str,
+                    cx: &mut Context<App>,
+                    click: fn(&mut App, &mut Context<App>)| {
+            button(id, cx, move |this, _, cx| click(this, cx))
+                .size(px(30.))
+                .justify_center()
+                .child(icon(name, 16., color::soft()))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(tool("open-folder", "folder-open", cx, App::open_folder))
+            .child(tool("terminal", "terminal-window", cx, App::open_terminal))
+            .child(tool("copy", "copy", cx, App::copy_reply))
+            .child(
+                button("toggle-activity", cx, |this, _, cx| {
+                    this.toggle_panel(Panel::Activity, cx)
+                })
+                .h(px(30.))
+                .px_2()
+                .when(self.panel == Some(Panel::Activity), |b| b.bg(color::sel()))
+                .child(icon("pulse", 16., color::soft()))
+                .child(if busy > 0 {
+                    format!("{busy} running")
+                } else {
+                    "Activity".to_owned()
+                }),
+            )
+            .child(
+                button("toggle-changes", cx, |this, _, cx| {
+                    this.toggle_panel(Panel::Changes, cx)
+                })
+                .h(px(30.))
+                .px_2()
+                .when(self.panel == Some(Panel::Changes), |b| b.bg(color::sel()))
+                .child(icon("git-diff", 16., color::soft()))
+                .child("Changes"),
+            )
+    }
+
+    /// The list above the message box: commands, folders or models.
+    fn menus(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let row = |id: (&'static str, usize), cx: &mut Context<App>, click: Click| {
+            button(id, cx, move |this, window, cx| click(this, window, cx))
+                .flex_none()
+                .min_h(px(30.))
+                .px_2()
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let commands = self.suggestions(cx);
+        if !commands.is_empty() {
+            for (index, command) in commands.into_iter().enumerate() {
+                let name = command.name.clone();
+                rows.push(
+                    row(
+                        ("command", index),
+                        cx,
+                        Box::new(move |this, window, cx| this.pick_command(&name, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(color::MONO)
+                            .text_size(px(13.))
+                            .child(format!("/{} {}", command.name, command.hint)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(color::faint())
+                            .child(command.description),
+                    )
+                    .into_any_element(),
+                );
+            }
+        } else {
+            match self.menu? {
+                Menu::Commands => rows.push(
+                    div()
+                        .p_2()
+                        .text_color(color::faint())
+                        .child("Commands appear once Claude Code has started in a folder.")
+                        .into_any_element(),
+                ),
+                Menu::Folders => {
+                    rows.push(
+                        row(
+                            ("folder-new", 0),
+                            cx,
+                            Box::new(|this, _, cx| this.choose_project(None, cx)),
+                        )
+                        .child(icon("plus", 14., color::soft()))
+                        .child("New folder in Switchyard")
+                        .into_any_element(),
+                    );
+                    let opened = self.projects.iter().filter(|p| !is_workspace(&p.path));
+                    for (index, project) in opened.enumerate() {
+                        let id = project.id;
+                        rows.push(
+                            row(
+                                ("folder-pick", index),
+                                cx,
+                                Box::new(move |this, _, cx| this.choose_project(Some(id), cx)),
+                            )
+                            .child(icon("folder", 14., color::soft()))
+                            .child(project.name())
+                            .into_any_element(),
+                        );
+                    }
+                    rows.push(
+                        row(
+                            ("folder-open-other", 0),
+                            cx,
+                            Box::new(|this, window, cx| {
+                                this.menu = None;
+                                this.add_folder(window, cx)
+                            }),
+                        )
+                        .child(icon("folder-plus", 14., color::soft()))
+                        .child("Open a folder…")
+                        .into_any_element(),
+                    );
+                }
+                Menu::Models => {
+                    let choices = std::iter::once((None, "Default model".to_owned())).chain(
+                        self.models
+                            .iter()
+                            .filter(|m| m.value != "default")
+                            .map(|m| (Some(m.value.clone()), m.name.clone())),
+                    );
+                    for (index, (value, name)) in choices.enumerate() {
+                        let chosen = value == self.model;
+                        rows.push(
+                            row(
+                                ("model-pick", index),
+                                cx,
+                                Box::new(move |this, _, cx| this.choose_model(value.clone(), cx)),
+                            )
+                            .child(div().flex_1().child(name))
+                            .when(chosen, |r| r.child(icon("check", 14., color::soft())))
+                            .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
+        Some(
+            div()
+                .id("menu")
+                .mb_2()
+                .p_1()
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .rounded(px(12.))
+                .bg(color::pop())
+                .border_1()
+                .border_color(color::line())
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn activity_view(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tasks: &[Task] = self
+            .current
+            .and_then(|chat| self.tasks.get(&chat))
+            .map_or(&[], Vec::as_slice);
+        let mut body = div()
+            .id("tasks")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_1();
+        type Wanted = fn(&Task) -> bool;
+        let sections: [(&str, Wanted); 3] = [
+            ("Running", |t| t.ok.is_none()),
+            ("Subagents", |t| t.ok.is_some() && t.agent.is_some()),
+            ("Commands", |t| t.ok.is_some() && t.agent.is_none()),
+        ];
+        for (title, wanted) in sections {
+            let mut found = tasks.iter().filter(|t| wanted(t)).rev().peekable();
+            if found.peek().is_none() {
+                continue;
+            }
+            body = body.child(div().mt_2().text_color(color::faint()).child(title));
+            for task in found.take(50) {
+                body = body.child(self.task_view(task, cx));
+            }
+        }
+        if tasks.is_empty() {
+            body = body.child(
+                div()
+                    .text_color(color::faint())
+                    .child("Commands and subagents show here as Claude runs them."),
+            );
+        }
+        side_panel("Activity", cx).child(body)
+    }
+
+    fn task_view(&self, task: &Task, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let id = task.id.clone();
+        let open = self.expanded.contains(&task.id);
+        let state = match task.ok {
+            None if task.background => ("in background", color::wait()),
+            None => ("running", color::wait()),
+            Some(true) => ("done", color::add()),
+            Some(false) => ("stopped", color::del()),
+        };
+        let symbol = if task.agent.is_some() {
+            "robot"
+        } else {
+            "terminal-window"
+        };
+        let now = task
+            .ok
+            .is_none()
+            .then(|| task.notes.last().cloned())
+            .flatten();
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(color::line())
+            .child(
+                button(
+                    SharedString::from(format!("task-{}", task.id)),
+                    cx,
+                    move |this, _, cx| this.toggle_expanded(&id, cx),
+                )
+                .p_2()
+                .child(icon(symbol, 15., color::soft()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(task.label.lines().next().unwrap_or_default().to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(state.1)
+                        .child(format!("{} {}", state.0, duration(task.elapsed()))),
+                ),
+            )
+            .children(now.map(|line| {
+                div()
+                    .px_2()
+                    .pb_2()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(color::faint())
+                    .child(line)
+            }));
+        if open {
+            let mut detail = task.label.clone();
+            if let Some(agent) = &task.agent {
+                detail = format!("{agent}: {detail}");
+            }
+            for note in &task.notes {
+                detail.push_str("\n· ");
+                detail.push_str(note);
+            }
+            if !task.output.is_empty() {
+                detail.push_str("\n\n");
+                detail.push_str(&task.output);
+            }
+            card = card.child(details(format!("task-detail-{}", task.id), detail));
+        }
+        card
+    }
+
+    /// What Claude is doing right now, with anything it has running.
+    fn status_view(&self) -> Option<AnyElement> {
+        let running = self.running_here()?;
+        let tasks: Vec<&Task> = self
+            .tasks
+            .get(&running.chat)
+            .into_iter()
+            .flatten()
+            .filter(|t| t.ok.is_none())
+            .collect();
+        let writing = matches!(self.blocks.last(), Some(Block::Text { open: true, .. }));
+        let doing = self.blocks.iter().rev().find_map(|block| match block {
+            Block::Step {
+                kind,
+                label,
+                ok: None,
+                ..
+            } => Some(format!("{} {}", verb(*kind), first_line(label, 60))),
+            _ => None,
+        });
+        let words = if !running.approvals.is_empty() {
+            "Waiting for your approval".to_owned()
+        } else if let Some(doing) = doing {
+            doing
+        } else if writing {
+            "Writing".to_owned()
+        } else {
+            "Thinking".to_owned()
+        };
+        let agents = tasks.iter().filter(|t| t.agent.is_some()).count();
+        let mut counts = duration(running.started.elapsed());
+        for (count, one, many) in [
+            (agents, "subagent", "subagents"),
+            (tasks.len() - agents, "command", "commands"),
+        ] {
+            if count > 0 {
+                let name = if count == 1 { one } else { many };
+                counts.push_str(&format!(" \u{b7} {count} {name}"));
+            }
+        }
+        let mut status = div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(13.))
+                .child(anim::spinner("status-spinner", 16., color::claude()))
+                .child(anim::shimmer(
+                    "status-words",
+                    format!("{words}\u{2026}"),
+                    color::claude(),
+                ))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(color::faint())
+                        .child(format!("({counts})")),
+                ),
+        );
+        for (index, task) in tasks.iter().enumerate() {
+            let now = task.notes.last().map_or_else(String::new, |note| {
+                format!(" \u{b7} {}", first_line(note, 50))
+            });
+            status = status.child(anim::appear(
+                format!("live-{}", task.id),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_6()
+                    .text_size(px(12.))
+                    .font_family(color::MONO)
+                    .text_color(color::soft())
+                    .child(anim::breathing(format!("live-dot-{index}"), color::wait()))
+                    .child(div().min_w_0().truncate().child(format!(
+                        "{}({}){now}",
+                        task.agent.as_deref().unwrap_or("Bash"),
+                        first_line(&task.label, 50),
+                    )))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(color::faint())
+                            .child(duration(task.elapsed())),
+                    ),
+            ));
+        }
+        // Until the reply starts, and while it is being written.
+        if running.approvals.is_empty() {
+            status = status.child(anim::dots("generating", color::claude()));
+        }
+        Some(status.into_any_element())
+    }
+
+    fn block_view(&self, index: usize, block: &Block, cx: &mut Context<Self>) -> AnyElement {
+        match block {
+            Block::User { text } => div()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .px_4()
+                        .py_2()
+                        .rounded(px(20.))
+                        .bg(color::raised())
+                        .child(text.clone()),
+                )
+                .into_any_element(),
+            Block::Text { text, .. } => {
+                TextView::markdown(("reply", index), text.clone()).into_any_element()
+            }
+            Block::Step {
+                id,
+                kind,
+                label,
+                ok,
+                output,
+            } => {
+                let step = StepBlock {
+                    index,
+                    id,
+                    kind: *kind,
+                    label,
+                    ok: *ok,
+                    output,
+                };
+                self.step_view(step, cx)
+            }
+            Block::Note { text, error } => div()
+                .text_size(px(13.))
+                .text_color(if *error { color::del() } else { color::faint() })
+                .child(text.clone())
+                .into_any_element(),
+        }
+    }
+
+    /// A tool call as Claude Code prints it: a dot, the call, then its result.
+    fn step_view(&self, block: StepBlock, cx: &mut Context<Self>) -> AnyElement {
+        let StepBlock {
+            index,
+            id,
+            kind,
+            label,
+            ok,
+            output,
+        } = block;
+        let live = ok.is_none() && self.running_here().is_some();
+        let dot = if live {
+            anim::breathing(format!("dot-{index}"), color::wait()).into_any_element()
+        } else {
+            div()
+                .size(px(8.))
+                .flex_none()
+                .rounded_full()
+                .bg(match ok {
+                    Some(true) => color::add(),
+                    Some(false) => color::del(),
+                    None => color::faint(),
+                })
+                .into_any_element()
+        };
+        let open = self.expanded.contains(id);
+        let key = id.to_owned();
+        let call = button(
+            SharedString::from(format!("step-{index}")),
+            cx,
+            move |this, _, cx| this.toggle_expanded(&key, cx),
+        )
+        .px_1()
+        .py_1()
+        .text_size(px(13.))
+        .font_family(color::MONO)
+        .child(dot)
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tool_name(kind)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(color::soft())
+                .child(format!("({})", first_line(label, 90))),
+        );
+        // A running subagent shows what it is doing under its own call.
+        let notes: Vec<String> = self
+            .current
+            .and_then(|chat| self.tasks.get(&chat))
+            .into_iter()
+            .flatten()
+            .find(|t| t.id == id && t.agent.is_some() && t.ok.is_none())
+            .map(|t| t.notes[t.notes.len().saturating_sub(3)..].to_vec())
+            .unwrap_or_default();
+        let lines = output.lines().count();
+        let summary = if !notes.is_empty() {
+            notes.join("\n")
+        } else if ok.is_none() {
+            if live { "Running\u{2026}" } else { "Stopped" }.to_owned()
+        } else if lines == 0 {
+            "(no output)".to_owned()
+        } else {
+            let mut shown = output
+                .lines()
+                .take(3)
+                .map(|line| first_line(line, 100))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if lines > 3 {
+                shown.push_str(&format!("\n\u{2026} +{} lines", lines - 3));
+            }
+            shown
+        };
+        let step = div().flex().flex_col().child(call);
+        if open {
+            let full = if output.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}\n\n{output}")
+            };
+            step.child(anim::appear(
+                format!("open-{id}"),
+                details(format!("step-detail-{index}"), full),
+            ))
+        } else {
+            step.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .pl_4()
+                    .text_size(px(12.))
+                    .font_family(color::MONO)
+                    .text_color(color::faint())
+                    .child(div().flex_none().child("\u{23bf}"))
+                    .child(div().min_w_0().overflow_hidden().child(summary)),
+            )
+        }
+        .into_any_element()
     }
 
     fn approval_bar(
@@ -463,32 +1101,89 @@ impl App {
 
     fn changes_card(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let files = if count == 1 { "file" } else { "files" };
-        div()
+        let changes = self
+            .current
+            .and_then(|id| self.changes.get(&id))
+            .map_or(&[][..], Vec::as_slice);
+        let added: u64 = changes.iter().filter_map(|c| c.added).sum();
+        let removed: u64 = changes.iter().filter_map(|c| c.removed).sum();
+        let all = self.expanded.contains("changed-files");
+        let shown = if all { changes.len() } else { 3 };
+        let counts = |added: Option<u64>, removed: Option<u64>| {
+            div()
+                .flex()
+                .flex_none()
+                .gap_2()
+                .font_family(color::MONO)
+                .text_size(px(12.))
+                .children(
+                    added
+                        .filter(|n| *n > 0)
+                        .map(|n| div().text_color(color::add()).child(format!("+{n}"))),
+                )
+                .children(
+                    removed
+                        .filter(|n| *n > 0)
+                        .map(|n| div().text_color(color::del()).child(format!("\u{2212}{n}"))),
+                )
+        };
+        let mut card = div()
             .flex()
-            .items_center()
-            .gap_2()
-            .p_3()
+            .flex_col()
+            .p_1()
             .rounded(px(12.))
             .border_1()
             .border_color(color::line())
             .text_size(px(14.))
-            .child(icon("file-code", 18., color::soft()))
-            .child(div().flex_1().child(format!("Changed {count} {files}")))
             .child(
-                button("undo", cx, |this, _, cx| this.undo(cx))
-                    .h(px(30.))
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .px_2()
-                    .child("Undo"),
-            )
-            .child(
-                button("view-changes", cx, |this, _, cx| {
-                    this.changes_open = true;
+                    .py_1()
+                    .child(format!("Changed {count} {files}"))
+                    .child(counts(Some(added), Some(removed)))
+                    .child(div().flex_1())
+                    .child(
+                        button("undo", cx, |this, _, cx| this.undo(cx))
+                            .px_2()
+                            .text_color(color::soft())
+                            .child("Undo"),
+                    ),
+            );
+        for (index, change) in changes.iter().take(shown).enumerate() {
+            let name = change.path.rsplit('/').next().unwrap_or(&change.path);
+            card = card.child(
+                button(("changed", index), cx, |this, _, cx| {
+                    this.panel = Some(Panel::Changes);
                     cx.notify();
                 })
-                .h(px(30.))
                 .px_2()
-                .child("View changes"),
-            )
+                .py_1()
+                .child(icon("code", 14., color::faint()))
+                .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                .child(counts(change.added, change.removed)),
+            );
+        }
+        if changes.len() > 3 {
+            let more = if all {
+                "Show less".to_owned()
+            } else {
+                format!("Show {} more", changes.len() - 3)
+            };
+            card = card.child(
+                button("more-changes", cx, |this, _, cx| {
+                    this.toggle_expanded("changed-files", cx)
+                })
+                .px_2()
+                .py_1()
+                .pl(px(30.))
+                .text_color(color::faint())
+                .child(more),
+            );
+        }
+        card
     }
 
     fn changes_view(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -565,93 +1260,95 @@ impl App {
                 )
             }
         }
-        div()
-            .w(px(440.))
-            .flex_none()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(color::line())
-            .child(
-                div()
-                    .h(px(52.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Changes"))
-                    .child(
-                        button("close-changes", cx, |this, _, cx| {
-                            this.changes_open = false;
-                            cx.notify();
-                        })
-                        .p_1()
-                        .child(icon("x", 16., color::soft())),
-                    ),
-            )
-            .child(body)
+        side_panel("Changes", cx).child(body)
     }
 }
 
-fn block_view(index: usize, block: &Block, live: bool) -> AnyElement {
-    match block {
-        Block::User { text } => div()
-            .flex()
-            .justify_end()
-            .child(
-                div()
-                    .max_w(px(560.))
-                    .px_4()
-                    .py_2()
-                    .rounded(px(20.))
-                    .bg(color::raised())
-                    .child(text.clone()),
-            )
-            .into_any_element(),
-        Block::Text { text, .. } => {
-            TextView::markdown(("reply", index), text.clone()).into_any_element()
-        }
-        Block::Step {
-            kind, label, ok, ..
-        } => {
-            let symbol = match kind {
-                StepKind::Command => "terminal-window",
-                StepKind::Read | StepKind::Edit => "file-code",
-                StepKind::Search => "magnifying-glass",
-                StepKind::Web | StepKind::Browser => "browser",
-                StepKind::Agent | StepKind::Other => "check",
-            };
+/// The parts of a `Block::Step`.
+struct StepBlock<'a> {
+    index: usize,
+    id: &'a str,
+    kind: StepKind,
+    label: &'a str,
+    ok: Option<bool>,
+    output: &'a str,
+}
+
+fn tool_name(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Command => "Bash",
+        StepKind::Read => "Read",
+        StepKind::Edit => "Update",
+        StepKind::Search => "Search",
+        StepKind::Web => "Web",
+        StepKind::Browser => "Browser",
+        StepKind::Agent => "Task",
+        StepKind::Other => "Tool",
+    }
+}
+
+fn verb(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Command => "Running",
+        StepKind::Read => "Reading",
+        StepKind::Edit => "Editing",
+        StepKind::Search => "Searching",
+        StepKind::Web | StepKind::Browser => "Browsing",
+        StepKind::Agent => "Delegating",
+        StepKind::Other => "Using",
+    }
+}
+
+/// The first line of `text`, cut to `limit` characters.
+fn first_line(text: &str, limit: usize) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}\u{2026}", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
+fn details(id: String, text: String) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .m_1()
+        .p_2()
+        .max_h(px(240.))
+        .overflow_y_scroll()
+        .rounded(px(8.))
+        .bg(color::bg())
+        .font_family(color::MONO)
+        .text_size(px(12.))
+        .text_color(color::soft())
+        .child(text)
+}
+
+/// The column on the right, with its title and close button.
+fn side_panel(title: &'static str, cx: &mut Context<App>) -> Div {
+    div()
+        .w(px(440.))
+        .flex_none()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_color(color::line())
+        .child(
             div()
+                .h(px(52.))
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap_2()
-                .text_size(px(13.))
-                .text_color(color::soft())
-                .child(icon(symbol, 15., color::faint()))
+                .justify_between()
+                .px_3()
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(color::MONO)
-                        .child(label.lines().next().unwrap_or_default().to_owned()),
-                )
-                .child(match ok {
-                    None => div().text_color(color::faint()).child(if live {
-                        "running"
-                    } else {
-                        "stopped"
-                    }),
-                    Some(true) => div(),
-                    Some(false) => div().text_color(color::del()).child("failed"),
-                })
-                .into_any_element()
-        }
-        Block::Note { text, error } => div()
-            .text_size(px(13.))
-            .text_color(if *error { color::del() } else { color::faint() })
-            .child(text.clone())
-            .into_any_element(),
-    }
+                    button("close-panel", cx, |this, _, cx| {
+                        this.panel = None;
+                        cx.notify();
+                    })
+                    .p_1()
+                    .child(icon("x", 16., color::soft())),
+                ),
+        )
 }

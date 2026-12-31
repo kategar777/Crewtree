@@ -19,7 +19,7 @@ Build step 1 is done for Claude Code, along with the git checkpoints from step 2
 | Codex | `codex app-server` over stdio | Built into the protocol |
 | Antigravity | `agy acp` over stdio | Through the Agent Client Protocol |
 
-Every process starts with a task and is closed when the task ends or the window closes. Plain `codex exec` and `agy -p` cannot show approval requests in another app's window.
+Claude Code is started when a chat is opened and kept for its next message, so replies start sooner. It closes after ten idle minutes, when another chat takes its place, or with the window. Plain `codex exec` and `agy -p` cannot show approval requests in another app's window.
 
 ## Still to confirm
 

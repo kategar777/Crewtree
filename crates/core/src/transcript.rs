@@ -22,6 +22,8 @@ pub enum Block {
         label: String,
         /// `None` while it runs.
         ok: Option<bool>,
+        #[serde(default)]
+        output: String,
     },
     /// A line from Switchyard itself, such as why a run failed.
     Note {
@@ -56,18 +58,21 @@ pub fn apply(blocks: &mut Vec<Block>, event: &AgentEvent) {
             kind: *kind,
             label: label.clone(),
             ok: None,
+            output: String::new(),
         }),
-        AgentEvent::StepDone { id, ok } => {
+        AgentEvent::StepDone { id, ok, output } => {
             let step = blocks.iter_mut().rev().find_map(|block| match block {
                 Block::Step {
                     id: other,
                     ok: state,
+                    output: text,
                     ..
-                } if other == id => Some(state),
+                } if other == id => Some((state, text)),
                 _ => None,
             });
-            if let Some(state) = step {
+            if let Some((state, text)) = step {
                 *state = Some(*ok);
+                text.clone_from(output);
             }
         }
         AgentEvent::Finished(finished) if !finished.ok => blocks.push(Block::Note {

@@ -15,7 +15,7 @@ pub fn spawn(command: Command) -> io::Result<Box<dyn ChildWrapper>> {
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        wrapped.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW.into()));
+        wrapped.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
         wrapped.wrap(process_wrap::tokio::JobObject);
     }
     wrapped.spawn()

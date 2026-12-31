@@ -40,6 +40,13 @@ icons![
     "square-fill",
     "triangle-fill",
     "stop-fill",
+    "robot",
+    "pulse",
+    "cpu",
+    "command",
+    "copy",
+    "circle-notch",
+    "code",
 ];
 
 pub struct Assets;

@@ -6,14 +6,14 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use crate::agent::{
-    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Run, RunRequest,
-    StepKind, Totals,
+    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model, Run,
+    RunRequest, SlashCommand, StepKind, Totals,
 };
 use crate::approval::{Broker, Question, SERVER, TOOL};
 use crate::process;
@@ -36,21 +36,35 @@ impl Adapter for Claude {
         let (events, receiver) = mpsc::unbounded_channel();
         let cancel = Cancel::default();
         let stop = cancel.clone();
+        let (prompts, next) = mpsc::unbounded_channel();
         let (program, helper, env) = (self.program.clone(), self.helper.clone(), self.env.clone());
         tokio::spawn(async move {
-            if let Err(error) = drive(program, helper, env, request, &events, stop).await {
+            if let Err(error) = drive(program, helper, env, request, &events, next, stop).await {
                 let _ = events.send(AgentEvent::Finished(Finished {
                     ok: false,
                     error: format!("{error:#}"),
-                    session_totals: None,
+                    usage: None,
                 }));
             }
         });
         Ok(Run {
             events: receiver,
             cancel,
+            prompts,
         })
     }
+}
+
+/// How long a process with nothing to do is kept for the next message.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+
+fn user_message(prompt: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": prompt}})
+}
+
+async fn send(stdin: &mut ChildStdin, message: &Value) -> std::io::Result<()> {
+    stdin.write_all(format!("{message}\n").as_bytes()).await?;
+    stdin.flush().await
 }
 
 async fn drive(
@@ -59,11 +73,13 @@ async fn drive(
     env: Vec<(String, String)>,
     request: RunRequest,
     events: &mpsc::UnboundedSender<AgentEvent>,
+    mut prompts: mpsc::UnboundedReceiver<String>,
     cancel: Cancel,
 ) -> Result<()> {
     let mut command = Command::new(&program);
     command
         .args(["-p", "--output-format", "stream-json", "--verbose"])
+        .args(["--input-format", "stream-json"])
         .arg("--include-partial-messages")
         .current_dir(&request.cwd)
         .envs(env)
@@ -72,6 +88,9 @@ async fn drive(
         .stderr(Stdio::piped());
     if let Some(session) = &request.session_id {
         command.arg("--resume").arg(session);
+    }
+    if let Some(model) = &request.model {
+        command.arg("--model").arg(model);
     }
 
     let (ask, mut questions) = mpsc::unbounded_channel::<Question>();
@@ -104,8 +123,14 @@ async fn drive(
     let mut stdin = child.stdin().take().context("No input pipe")?;
     let stdout = child.stdout().take().context("No output pipe")?;
     let mut stderr = child.stderr().take().context("No error pipe")?;
-    stdin.write_all(request.prompt.as_bytes()).await?;
-    drop(stdin);
+    let hello = json!({"type": "control_request", "request_id": "init",
+        "request": {"subtype": "initialize"}});
+    send(&mut stdin, &hello).await?;
+    // An empty prompt only starts the CLI, so the first message is quick.
+    let mut busy = !request.prompt.is_empty();
+    if busy {
+        send(&mut stdin, &user_message(&request.prompt)).await?;
+    }
     let errors = tokio::spawn(async move {
         let mut tail = Vec::new();
         let mut buffer = [0; 4096];
@@ -117,15 +142,29 @@ async fn drive(
     });
 
     let mut lines = BufReader::new(stdout).lines();
-    let finished = loop {
+    let mut background = 0;
+    // Whether this turn has shown any reply text.
+    let mut spoke = false;
+    // The CLI's totals are for the whole process, so each turn takes its share.
+    let mut counted = Totals::default();
+    let last = loop {
         tokio::select! {
-            () = cancel.cancelled() => break Some(failed("Cancelled")),
+            () = cancel.cancelled() => break busy.then(|| failed("Cancelled")),
             () = events.closed() => break None,
+            next = prompts.recv() => {
+                let Some(prompt) = next else { break None };
+                busy = true;
+                send(&mut stdin, &user_message(&prompt)).await?;
+            }
+            () = tokio::time::sleep(IDLE), if !busy && background == 0 => break None,
             Some(question) = questions.recv() => {
                 let _ = events.send(AgentEvent::Approval(approval(question, &request.cwd)));
             }
             line = lines.next_line() => {
                 let Some(line) = line? else {
+                    if !busy {
+                        break None;
+                    }
                     let status = child.wait().await?;
                     let tail = tokio::time::timeout(Duration::from_secs(1), errors)
                         .await
@@ -141,27 +180,39 @@ async fn drive(
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                let mut result = None;
-                for event in parse(&value, &request.cwd) {
-                    match event {
-                        AgentEvent::Finished(finished) => result = Some(finished),
-                        event => drop(events.send(event)),
-                    }
+                if value["type"] == "system" && value["subtype"] == "background_tasks_changed" {
+                    background = value["tasks"].as_array().map_or(0, Vec::len);
                 }
-                if result.is_some() {
-                    break result;
+                for mut event in parse(&value, &request.cwd) {
+                    match &mut event {
+                        // Claude can start a turn itself when a background task ends.
+                        AgentEvent::Started { .. } => busy = true,
+                        AgentEvent::TextDelta(_) | AgentEvent::TextDone(_) => spoke = true,
+                        AgentEvent::Finished(finished) => {
+                            // Some slash commands answer only in the result.
+                            let reply = value["result"].as_str().unwrap_or_default();
+                            if finished.ok && !spoke && !reply.is_empty() {
+                                let _ = events.send(AgentEvent::TextDone(reply.to_owned()));
+                            }
+                            busy = false;
+                            spoke = false;
+                            if let Some(total) = finished.usage {
+                                finished.usage = Some(total.since(counted));
+                                counted = total;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = events.send(event);
                 }
             }
         }
     };
 
-    // Let a finished CLI exit by itself, then stop whatever it left running.
-    if finished.as_ref().is_some_and(|finished| finished.ok) {
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-    }
+    drop(stdin);
     let _ = child.start_kill();
     let _ = child.wait().await;
-    if let Some(finished) = finished {
+    if let Some(finished) = last {
         let _ = events.send(AgentEvent::Finished(finished));
     }
     Ok(())
@@ -171,18 +222,24 @@ fn failed(error: &str) -> Finished {
     Finished {
         ok: false,
         error: error.to_owned(),
-        session_totals: None,
+        usage: None,
     }
 }
 
 /// Turns one line of `stream-json` output into events.
 fn parse(line: &Value, cwd: &Path) -> Vec<AgentEvent> {
-    // Messages from subagents belong to the step that started them.
-    if !line["parent_tool_use_id"].is_null() {
-        return Vec::new();
-    }
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let blocks = || line["message"]["content"].as_array().into_iter().flatten();
+    // Messages from subagents belong to the step that started them.
+    if let Some(parent) = line["parent_tool_use_id"].as_str() {
+        return blocks()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| AgentEvent::TaskNote {
+                id: parent.to_owned(),
+                line: step(&text(&block["name"]), &block["input"], cwd).1,
+            })
+            .collect();
+    }
     match line["type"].as_str() {
         Some("system") if line["subtype"] == "init" => vec![AgentEvent::Started {
             session_id: text(&line["session_id"]),
@@ -210,8 +267,43 @@ fn parse(line: &Value, cwd: &Path) -> Vec<AgentEvent> {
             .map(|block| AgentEvent::StepDone {
                 id: text(&block["tool_use_id"]),
                 ok: block["is_error"] != true,
+                output: output(&block["content"]),
             })
             .collect(),
+        Some("system") if line["subtype"] == "task_started" => vec![AgentEvent::TaskStarted {
+            id: text(&line["tool_use_id"]),
+            label: text(&line["description"]),
+            agent: line["subagent_type"].as_str().map(str::to_owned),
+            background: line["is_backgrounded"] == true,
+        }],
+        Some("system") if line["subtype"] == "task_progress" => vec![AgentEvent::TaskNote {
+            id: text(&line["tool_use_id"]),
+            line: text(&line["description"]),
+        }],
+        Some("system") if line["subtype"] == "task_notification" => vec![AgentEvent::TaskDone {
+            id: text(&line["tool_use_id"]),
+            ok: line["status"] == "completed",
+            summary: shorten(&text(&line["summary"])),
+        }],
+        Some("control_response") if line["response"]["request_id"] == "init" => {
+            let body = &line["response"]["response"];
+            let list = |key: &str| body[key].as_array().into_iter().flatten();
+            vec![AgentEvent::Catalog {
+                commands: list("commands")
+                    .map(|command| SlashCommand {
+                        name: text(&command["name"]),
+                        description: text(&command["description"]),
+                        hint: text(&command["argumentHint"]),
+                    })
+                    .collect(),
+                models: list("models")
+                    .map(|model| Model {
+                        value: text(&model["value"]),
+                        name: text(&model["displayName"]),
+                    })
+                    .collect(),
+            }]
+        }
         Some("result") => {
             let ok = line["is_error"] != true && line["subtype"] == "success";
             let error = if ok {
@@ -226,14 +318,14 @@ fn parse(line: &Value, cwd: &Path) -> Vec<AgentEvent> {
             vec![AgentEvent::Finished(Finished {
                 ok,
                 error,
-                session_totals: totals(line),
+                usage: totals(line),
             })]
         }
         _ => Vec::new(),
     }
 }
 
-/// `modelUsage` and `total_cost_usd` cover the whole session, resumes included.
+/// `modelUsage` and `total_cost_usd` cover everything this process has done.
 fn totals(result: &Value) -> Option<Totals> {
     let models = result["modelUsage"].as_object()?;
     if models.is_empty() {
@@ -252,6 +344,28 @@ fn totals(result: &Value) -> Option<Totals> {
         totals.output += count("outputTokens");
     }
     Some(totals)
+}
+
+fn shorten(text: &str) -> String {
+    match text.char_indices().nth(4000) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// A tool result's text, cut to a readable length.
+fn output(content: &Value) -> String {
+    match content {
+        Value::String(text) => shorten(text),
+        Value::Array(parts) => shorten(
+            &parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => String::new(),
+    }
 }
 
 fn step(tool: &str, input: &Value, cwd: &Path) -> (StepKind, String) {
@@ -326,6 +440,29 @@ mod tests {
         let line = json!({ "type": "assistant", "parent_tool_use_id": "t1",
             "message": { "content": [{ "type": "text", "text": "inside" }] } });
         assert!(parse(&line, Path::new("/p")).is_empty());
+    }
+
+    #[test]
+    fn reads_the_catalog_and_tasks() {
+        let line = json!({ "type": "control_response", "response": { "request_id": "init",
+            "response": { "commands": [{ "name": "compact", "description": "d", "argumentHint": "" }],
+                          "models": [{ "value": "opus", "displayName": "Opus" }] } } });
+        assert!(matches!(&parse(&line, Path::new("/p"))[..],
+            [AgentEvent::Catalog { commands, models }] if commands[0].name == "compact" && models[0].value == "opus"));
+        let line = json!({ "type": "system", "subtype": "task_started", "tool_use_id": "t1",
+            "description": "count files", "subagent_type": "general-purpose" });
+        assert!(matches!(
+            &parse(&line, Path::new("/p"))[..],
+            [AgentEvent::TaskStarted {
+                agent: Some(_),
+                background: false,
+                ..
+            }]
+        ));
+        let line = json!({ "type": "assistant", "parent_tool_use_id": "t1", "message": { "content":
+            [{ "type": "tool_use", "name": "Bash", "input": { "command": "ls" } }] } });
+        assert!(matches!(&parse(&line, Path::new("/p"))[..],
+            [AgentEvent::TaskNote { line, .. }] if line == "ls"));
     }
 
     #[test]

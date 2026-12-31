@@ -33,7 +33,7 @@ struct Seen {
     finished: Finished,
 }
 
-async fn collect(mut run: Run, allow: bool) -> Seen {
+async fn collect(run: &mut Run, allow: bool) -> Seen {
     let (mut session, mut asked, mut steps, mut text) =
         (String::new(), Vec::new(), Vec::new(), String::new());
     let mut kinds = std::collections::HashMap::new();
@@ -49,9 +49,9 @@ async fn collect(mut run: Run, allow: bool) -> Seen {
                 AgentEvent::StepStarted { id, kind, .. } => {
                     kinds.insert(id, kind);
                 }
-                AgentEvent::StepDone { id, ok } => steps.push((kinds[&id], ok)),
+                AgentEvent::StepDone { id, ok, .. } => steps.push((kinds[&id], ok)),
                 AgentEvent::Finished(finished) => return finished,
-                AgentEvent::TextDone(_) => {}
+                _ => {}
             }
         }
         panic!("The run ended without a result");
@@ -73,6 +73,7 @@ fn request(folder: &Path, approvals: Approvals, session: Option<&str>) -> RunReq
         prompt: "Create the file".to_owned(),
         session_id: session.map(str::to_owned),
         approvals,
+        model: None,
     }
 }
 
@@ -87,7 +88,7 @@ async fn approvals_resume_and_usage() {
     let made = project.path().join("made-by-agent.txt");
 
     let run = claude.start(request(project.path(), Approvals::AskFirst, None));
-    let refused = collect(run.unwrap(), false).await;
+    let refused = collect(&mut run.unwrap(), false).await;
     assert_eq!(refused.asked, ["Run touch made-by-agent.txt && echo hi"]);
     assert_eq!(refused.steps, [(StepKind::Command, false)]);
     assert!(!made.exists());
@@ -97,17 +98,16 @@ async fn approvals_resume_and_usage() {
         Approvals::AskFirst,
         Some(&refused.session),
     ));
-    let allowed = collect(run.unwrap(), true).await;
+    let allowed = collect(&mut run.unwrap(), true).await;
     assert!(allowed.finished.ok, "{}", allowed.finished.error);
     assert_eq!(allowed.session, refused.session);
     assert_eq!(allowed.steps, [(StepKind::Command, true)]);
     assert!(allowed.text.contains("Done"));
     assert!(made.exists());
 
-    let first: Totals = refused.finished.session_totals.unwrap();
-    let second = allowed.finished.session_totals.unwrap();
-    let share = second.since(first);
-    assert!(share.output > 0 && share.output < second.output);
+    let first: Totals = refused.finished.usage.unwrap();
+    let second = allowed.finished.usage.unwrap();
+    assert!(first.output > 0 && second.output > 0);
 }
 
 #[tokio::test]
@@ -118,7 +118,7 @@ async fn always_deny_never_asks() {
         return;
     };
     let run = claude.start(request(project.path(), Approvals::AlwaysDeny, None));
-    let seen = collect(run.unwrap(), true).await;
+    let seen = collect(&mut run.unwrap(), true).await;
     assert!(seen.asked.is_empty());
     assert!(!project.path().join("made-by-agent.txt").exists());
 }
@@ -138,6 +138,29 @@ async fn cancel_ends_the_run() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         cancel.cancel();
     });
-    let seen = collect(run, true).await;
+    let seen = collect(&mut { run }, true).await;
     assert_eq!(seen.finished.error, "Cancelled");
+}
+
+#[tokio::test]
+async fn a_second_message_goes_to_the_same_process() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let Some(claude) = adapter(home.path()) else {
+        return;
+    };
+    // Started with nothing to say, as the window does ahead of time.
+    let mut start = request(project.path(), Approvals::AskFirst, None);
+    start.prompt = String::new();
+    let mut run = claude.start(start).unwrap();
+    run.prompts.send("Create the file".to_owned()).unwrap();
+    let first = collect(&mut run, false).await;
+    run.prompts.send("Create the file".to_owned()).unwrap();
+    let second = collect(&mut run, true).await;
+    assert!(second.finished.ok, "{}", second.finished.error);
+    assert_eq!(second.session, first.session);
+    // Each message reports its own share, not the process's running total.
+    let used = |seen: &Seen| seen.finished.usage.unwrap().output;
+    assert_eq!(used(&second), used(&first));
+    assert!(project.path().join("made-by-agent.txt").exists());
 }

@@ -16,7 +16,9 @@ Needs Rust 1.89 or newer, Git, and Claude Code signed in.
 cargo run --release
 ```
 
-GitHub Actions builds the Windows `.exe` on each push to `main` that changes the code.
+GitHub Actions lints, tests and builds Switchyard for Windows, macOS and Linux, and keeps each build as a download on the run.
+
+Linux needs the packages listed in [.github/workflows/build.yml](.github/workflows/build.yml).
 
 ## Working on it
 

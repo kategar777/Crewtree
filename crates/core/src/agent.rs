@@ -76,6 +76,8 @@ pub struct RunRequest {
     /// The CLI's own session ID. Set it to continue an earlier chat.
     pub session_id: Option<String>,
     pub approvals: Approvals,
+    /// `None` for the CLI's own default.
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +103,18 @@ pub struct Totals {
 }
 
 impl Totals {
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            input: self.input + other.input,
+            cached: self.cached + other.cached,
+            output: self.output + other.output,
+            cost: match (self.cost, other.cost) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or_default() + b.unwrap_or_default()),
+            },
+        }
+    }
+
     /// This run's share of a running total.
     pub fn since(self, earlier: Self) -> Self {
         Self {
@@ -119,9 +133,8 @@ pub struct Finished {
     pub ok: bool,
     /// Why the run failed. Empty when it didn't.
     pub error: String,
-    /// Totals for the whole session, including earlier runs.
-    /// `None` when the CLI reported nothing.
-    pub session_totals: Option<Totals>,
+    /// What this message used. `None` when the CLI reported nothing.
+    pub usage: Option<Totals>,
 }
 
 #[derive(Debug)]
@@ -131,6 +144,20 @@ pub struct ApprovalRequest {
     /// The command, file or tool name.
     pub subject: String,
     pub reply: oneshot::Sender<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    pub hint: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    /// What `--model` takes.
+    pub value: String,
+    pub name: String,
 }
 
 #[derive(Debug)]
@@ -151,6 +178,30 @@ pub enum AgentEvent {
     StepDone {
         id: String,
         ok: bool,
+        output: String,
+    },
+    /// The slash commands and models this installation offers.
+    Catalog {
+        commands: Vec<SlashCommand>,
+        models: Vec<Model>,
+    },
+    /// A subagent or background command started. `id` is the step that began it.
+    TaskStarted {
+        id: String,
+        label: String,
+        /// The subagent's type; `None` for a command.
+        agent: Option<String>,
+        background: bool,
+    },
+    /// What a task is doing now.
+    TaskNote {
+        id: String,
+        line: String,
+    },
+    TaskDone {
+        id: String,
+        ok: bool,
+        summary: String,
     },
     Approval(ApprovalRequest),
     Finished(Finished),
@@ -172,6 +223,8 @@ impl Cancel {
 pub struct Run {
     pub events: mpsc::UnboundedReceiver<AgentEvent>,
     pub cancel: Cancel,
+    /// Sends the next message to the same process. Dropping it ends the run.
+    pub prompts: mpsc::UnboundedSender<String>,
 }
 
 /// One agent CLI. Set `session_id` on the request to resume, and use the

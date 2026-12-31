@@ -1,0 +1,62 @@
+name: Build
+on:
+  push:
+    branches: [main, "ui/**"]
+    paths: ["Cargo.*", "crates/**", "tools/**", ".github/workflows/build.yml"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            binary: switchyard.exe
+          - os: macos-latest
+            name: macos
+            binary: switchyard
+          - os: ubuntu-latest
+            name: linux
+            binary: switchyard
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libssl-dev libvulkan-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
+      - run: rustup update stable && rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The CLI tests drive the real Claude Code against a stand-in API, so they
+      # need no account.
+      - run: npm install -g @anthropic-ai/claude-code@2.1.358
+      - name: Test
+        run: |
+          python=$(command -v python3 || command -v python)
+          "$python" tools/fake-anthropic.py > fake-api.log 2>&1 &
+          claude=$(command -v claude)
+          if [ "$RUNNER_OS" = Windows ]; then claude=$(cygpath -w "$claude.cmd"); fi
+          SWITCHYARD_TEST_CLAUDE="$claude" cargo test --workspace
+      - run: cargo build --release -p switchyard
+      - name: Pack
+        # A tar keeps the program's run permission through the download.
+        if: runner.os != 'Windows'
+        run: tar -C target/release -czf switchyard-${{ matrix.name }}.tar.gz ${{ matrix.binary }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switchyard-${{ matrix.name }}
+          path: ${{ runner.os == 'Windows' && 'target/release/switchyard.exe' || format('switchyard-{0}.tar.gz', matrix.name) }}
+          if-no-files-found: error
