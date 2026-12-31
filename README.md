@@ -6,7 +6,17 @@ Switchyard starts the CLI you pick, shows its output and approval requests, and 
 
 ## Status
 
-Planning. No app code yet. See [docs/plan.md](docs/plan.md).
+Early. Claude Code works: chats, live replies, approval prompts, a list of changed files and Undo. Codex, Antigravity, connectors, skills, Playwright, the test loop and the usage screen are not built yet. See [docs/plan.md](docs/plan.md).
+
+## Building
+
+Needs Rust 1.89 or newer, Git, and Claude Code signed in.
+
+```sh
+cargo run --release
+```
+
+GitHub Actions builds the Windows `.exe` on each push to `main` that changes the code.
 
 ## Working on it
 

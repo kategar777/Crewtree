@@ -1,0 +1,22 @@
+name: Windows build
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.*", "crates/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo test -p switchyard-core
+      - run: cargo build --release -p switchyard
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switchyard-windows
+          path: target/release/switchyard.exe
+          if-no-files-found: error

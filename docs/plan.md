@@ -1,6 +1,6 @@
 # Switchyard plan
 
-Draft, waiting for approval. No app code is written until it is approved.
+Build step 1 is done for Claude Code, along with the git checkpoints from step 2.
 
 ## Proposed stack
 
