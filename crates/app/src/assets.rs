@@ -8,7 +8,7 @@ macro_rules! icons {
     ($($name:literal),* $(,)?) => {
         fn icon(path: &str) -> Option<&'static [u8]> {
             match path {
-                $(concat!("switchyard/", $name, ".svg") => {
+                $(concat!("crewtree/", $name, ".svg") => {
                     Some(include_bytes!(concat!("../assets/icons/", $name, ".svg")))
                 })*
                 _ => None,

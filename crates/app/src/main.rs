@@ -11,8 +11,8 @@ use gpui_kit::*;
 
 fn main() -> anyhow::Result<()> {
     // Claude Code starts us again like this to ask for permission.
-    if std::env::args().nth(1).as_deref() == Some(switchyard_core::approval::HELPER_FLAG) {
-        return switchyard_core::approval::run_helper();
+    if std::env::args().nth(1).as_deref() == Some(crewtree_core::approval::HELPER_FLAG) {
+        return crewtree_core::approval::run_helper();
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let handle = runtime.handle().clone();
@@ -36,7 +36,7 @@ fn main() -> anyhow::Result<()> {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
                 window_min_size: Some(size(px(760.), px(520.))),
-                app_id: Some("switchyard".into()),
+                app_id: Some("crewtree".into()),
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {

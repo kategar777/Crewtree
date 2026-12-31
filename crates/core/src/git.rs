@@ -29,10 +29,10 @@ fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
         // Checkpoints hold files byte for byte, so Undo keeps line endings.
         .args(["-c", "core.autocrlf=false"])
         .args(args)
-        .env("GIT_AUTHOR_NAME", "Switchyard")
-        .env("GIT_AUTHOR_EMAIL", "switchyard@localhost")
-        .env("GIT_COMMITTER_NAME", "Switchyard")
-        .env("GIT_COMMITTER_EMAIL", "switchyard@localhost");
+        .env("GIT_AUTHOR_NAME", "Crewtree")
+        .env("GIT_AUTHOR_EMAIL", "crewtree@localhost")
+        .env("GIT_COMMITTER_NAME", "Crewtree")
+        .env("GIT_COMMITTER_EMAIL", "crewtree@localhost");
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
@@ -68,21 +68,21 @@ fn snapshot(root: &Path) -> Result<String> {
     }
     git(root, &["add", "-A"], Some(&index))?;
     let tree = line(git(root, &["write-tree"], Some(&index))?);
-    let mut args = vec!["commit-tree", &tree, "-m", "Switchyard checkpoint"];
+    let mut args = vec!["commit-tree", &tree, "-m", "Crewtree checkpoint"];
     if let Some(head) = &head {
         args.extend(["-p", head]);
     }
     Ok(line(git(root, &args, None)?))
 }
 
-/// Takes a checkpoint and keeps it under `refs/switchyard/`.
+/// Takes a checkpoint and keeps it under `refs/crewtree/`.
 /// Returns `None` outside a git repository.
 pub fn checkpoint(folder: &Path, name: &str) -> Result<Option<String>> {
     let Some(root) = repository(folder) else {
         return Ok(None);
     };
     let commit = snapshot(&root)?;
-    let reference = format!("refs/switchyard/{name}");
+    let reference = format!("refs/crewtree/{name}");
     git(&root, &["update-ref", &reference, &commit], None)?;
     Ok(Some(commit))
 }

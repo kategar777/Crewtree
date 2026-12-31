@@ -25,7 +25,7 @@ pub enum Block {
         #[serde(default)]
         output: String,
     },
-    /// A line from Switchyard itself, such as why a run failed.
+    /// A line from Crewtree itself, such as why a run failed.
     Note {
         text: String,
         error: bool,

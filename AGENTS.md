@@ -1,4 +1,4 @@
-# Switchyard agent rules
+# Crewtree agent rules
 
 Read [docs/plan.md](docs/plan.md) before changing anything.
 

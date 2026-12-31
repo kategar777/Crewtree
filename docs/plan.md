@@ -1,4 +1,4 @@
-# Switchyard plan
+# Crewtree plan
 
 Build step 1 is done for Claude Code, along with the git checkpoints from step 2.
 

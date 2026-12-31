@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [main, "ui/**"]
+    branches: [main, app, "ui/**"]
     paths: ["Cargo.*", "crates/**", "tools/**", ".github/workflows/build.yml"]
   pull_request:
   workflow_dispatch:
@@ -15,13 +15,13 @@ jobs:
         include:
           - os: windows-latest
             name: windows
-            binary: switchyard.exe
+            binary: crewtree.exe
           - os: macos-latest
             name: macos
-            binary: switchyard
+            binary: crewtree
           - os: ubuntu-latest
             name: linux
-            binary: switchyard
+            binary: crewtree
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -49,14 +49,14 @@ jobs:
           "$python" tools/fake-anthropic.py > fake-api.log 2>&1 &
           claude=$(command -v claude)
           if [ "$RUNNER_OS" = Windows ]; then claude=$(cygpath -w "$claude.cmd"); fi
-          SWITCHYARD_TEST_CLAUDE="$claude" cargo test --workspace
-      - run: cargo build --release -p switchyard
+          CREWTREE_TEST_CLAUDE="$claude" cargo test --workspace
+      - run: cargo build --release -p crewtree
       - name: Pack
         # A tar keeps the program's run permission through the download.
         if: runner.os != 'Windows'
-        run: tar -C target/release -czf switchyard-${{ matrix.name }}.tar.gz ${{ matrix.binary }}
+        run: tar -C target/release -czf crewtree-${{ matrix.name }}.tar.gz ${{ matrix.binary }}
       - uses: actions/upload-artifact@v4
         with:
-          name: switchyard-${{ matrix.name }}
-          path: ${{ runner.os == 'Windows' && 'target/release/switchyard.exe' || format('switchyard-{0}.tar.gz', matrix.name) }}
+          name: crewtree-${{ matrix.name }}
+          path: ${{ runner.os == 'Windows' && 'target/release/crewtree.exe' || format('crewtree-{0}.tar.gz', matrix.name) }}
           if-no-files-found: error

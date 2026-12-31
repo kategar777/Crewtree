@@ -1,8 +1,8 @@
-# Switchyard
+# Crewtree
 
 A lightweight Windows desktop app for running coding tasks on Claude Code, Codex or Antigravity from one window. It is written in Rust.
 
-Switchyard starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
+Crewtree starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
 
 ## Status
 
@@ -16,7 +16,7 @@ Needs Rust 1.89 or newer, Git, and Claude Code signed in.
 cargo run --release
 ```
 
-GitHub Actions lints, tests and builds Switchyard for Windows, macOS and Linux, and keeps each build as a download on the run.
+GitHub Actions lints, tests and builds Crewtree for Windows, macOS and Linux, and keeps each build as a download on the run.
 
 Linux needs the packages listed in [.github/workflows/build.yml](.github/workflows/build.yml).
 

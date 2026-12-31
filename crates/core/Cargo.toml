@@ -1,6 +1,6 @@
 [package]
-name = "switchyard-core"
-description = "Runs agent CLIs and stores chats for Switchyard"
+name = "crewtree-core"
+description = "Runs agent CLIs and stores chats for Crewtree"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

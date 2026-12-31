@@ -1,5 +1,5 @@
 [package]
-name = "switchyard"
+name = "crewtree"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,5 +12,5 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 gpui-kit = "1.2"
 serde_json = "1"
-switchyard-core = { path = "../core" }
+crewtree-core = { path = "../core" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
