@@ -1,0 +1,212 @@
+//! Checkpoints before each run, so its changes can be shown and undone.
+//!
+//! A checkpoint is a commit that sits outside every branch. It is built with a
+//! throwaway index, so the person's staging area is never touched.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+/// One file that differs from a checkpoint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub path: String,
+    /// `None` for binary files.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+    /// The file's part of the diff.
+    pub patch: String,
+}
+
+fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(folder)
+        .args(["-c", "core.quotepath=off"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Switchyard")
+        .env("GIT_AUTHOR_EMAIL", "switchyard@localhost")
+        .env("GIT_COMMITTER_NAME", "Switchyard")
+        .env("GIT_COMMITTER_EMAIL", "switchyard@localhost");
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let output = command.output().context("Couldn't run git")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(output.stdout)
+}
+
+fn line(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
+/// The top folder of the repository holding `folder`, if there is one.
+pub fn repository(folder: &Path) -> Option<PathBuf> {
+    git(folder, &["rev-parse", "--show-toplevel"], None)
+        .ok()
+        .map(|output| PathBuf::from(line(output)))
+}
+
+/// Commits the working tree as it is now, ignored files aside.
+fn snapshot(root: &Path) -> Result<String> {
+    let scratch = tempfile::tempdir()?;
+    let index = scratch.path().join("index");
+    let head = git(root, &["rev-parse", "--verify", "-q", "HEAD"], None)
+        .ok()
+        .map(line);
+    if let Some(head) = &head {
+        git(root, &["read-tree", head], Some(&index))?;
+    }
+    git(root, &["add", "-A"], Some(&index))?;
+    let tree = line(git(root, &["write-tree"], Some(&index))?);
+    let mut args = vec!["commit-tree", &tree, "-m", "Switchyard checkpoint"];
+    if let Some(head) = &head {
+        args.extend(["-p", head]);
+    }
+    Ok(line(git(root, &args, None)?))
+}
+
+/// Takes a checkpoint and keeps it under `refs/switchyard/`.
+/// Returns `None` outside a git repository.
+pub fn checkpoint(folder: &Path, name: &str) -> Result<Option<String>> {
+    let Some(root) = repository(folder) else {
+        return Ok(None);
+    };
+    let commit = snapshot(&root)?;
+    let reference = format!("refs/switchyard/{name}");
+    git(&root, &["update-ref", &reference, &commit], None)?;
+    Ok(Some(commit))
+}
+
+fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)>> {
+    let output = git(
+        root,
+        &["diff", "--no-renames", "--name-status", "-z", from, to],
+        None,
+    )?;
+    let mut fields = output.split(|&byte| byte == 0).filter(|f| !f.is_empty());
+    let mut paths = Vec::new();
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        paths.push((
+            char::from(status[0]),
+            String::from_utf8_lossy(path).into_owned(),
+        ));
+    }
+    Ok(paths)
+}
+
+/// What has changed in the working tree since `checkpoint`.
+pub fn changes(folder: &Path, checkpoint: &str) -> Result<Vec<Change>> {
+    let root = repository(folder).context("This folder is not a git repository")?;
+    let now = snapshot(&root)?;
+    changed_paths(&root, checkpoint, &now)?
+        .into_iter()
+        .map(|(_, path)| {
+            let diff = |flag: &str| {
+                git(
+                    &root,
+                    &[
+                        "--literal-pathspecs",
+                        "diff",
+                        "--no-renames",
+                        flag,
+                        checkpoint,
+                        &now,
+                        "--",
+                        &path,
+                    ],
+                    None,
+                )
+                .map(|output| String::from_utf8_lossy(&output).into_owned())
+            };
+            let counts = diff("--numstat")?;
+            let mut counts = counts.split('\t').map(|count| count.parse().ok());
+            let (added, removed) = (counts.next().flatten(), counts.next().flatten());
+            let patch = diff("--patch")?;
+            Ok(Change {
+                path,
+                added,
+                removed,
+                patch,
+            })
+        })
+        .collect()
+}
+
+/// Puts the working tree back to how it was at `checkpoint`. A second
+/// checkpoint is kept first, so undoing can itself be recovered from.
+pub fn undo(folder: &Path, checkpoint_commit: &str) -> Result<()> {
+    let root = repository(folder).context("This folder is not a git repository")?;
+    let now = checkpoint(&root, "before-undo")?.context("Couldn't save the current files")?;
+    for (status, path) in changed_paths(&root, checkpoint_commit, &now)? {
+        if status == 'A' {
+            std::fs::remove_file(root.join(&path))
+                .with_context(|| format!("Couldn't remove {path}"))?;
+        } else {
+            let source = format!("--source={checkpoint_commit}");
+            git(
+                &root,
+                &[
+                    "--literal-pathspecs",
+                    "restore",
+                    &source,
+                    "--worktree",
+                    "--",
+                    &path,
+                ],
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn undo_restores_files_and_leaves_staging_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        git(root, &["init", "-q"], None).unwrap();
+        fs::write(root.join("kept.txt"), "one\n").unwrap();
+        git(root, &["add", "-A"], None).unwrap();
+        git(root, &["commit", "-qm", "start"], None).unwrap();
+        // Work in progress that was there before the run.
+        fs::write(root.join("mine.txt"), "draft\n").unwrap();
+        let before = git(root, &["status", "--porcelain"], None).unwrap();
+
+        let point = checkpoint(root, "test").unwrap().unwrap();
+        fs::write(root.join("kept.txt"), "two\n").unwrap();
+        fs::write(root.join("new.txt"), "agent\n").unwrap();
+        fs::remove_file(root.join("mine.txt")).unwrap();
+
+        let changed = changes(root, &point).unwrap();
+        let names: Vec<_> = changed.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(names, ["kept.txt", "mine.txt", "new.txt"]);
+        assert_eq!((changed[0].added, changed[0].removed), (Some(1), Some(1)));
+
+        undo(root, &point).unwrap();
+        assert_eq!(fs::read_to_string(root.join("kept.txt")).unwrap(), "one\n");
+        assert_eq!(
+            fs::read_to_string(root.join("mine.txt")).unwrap(),
+            "draft\n"
+        );
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(git(root, &["status", "--porcelain"], None).unwrap(), before);
+    }
+
+    #[test]
+    fn a_plain_folder_has_no_checkpoint() {
+        let folder = tempfile::tempdir().unwrap();
+        assert_eq!(checkpoint(folder.path(), "test").unwrap(), None);
+    }
+}

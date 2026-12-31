@@ -1,0 +1,10 @@
+[package]
+name = "switchyard"
+description = "One desktop window for Claude Code, Codex and Antigravity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+switchyard-core = { path = "../core" }
