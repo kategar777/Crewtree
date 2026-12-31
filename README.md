@@ -1,6 +1,6 @@
-# Agent Project Workflow
+# Crewtree
 
-Agent Project Workflow is a Rust command-line tool. Agents work on the same Git project in separate worktrees, claim files before editing, and coordinate through a shared inbox.
+Crewtree is a Rust command-line tool, run as `apm`. Agents work on the same Git project in separate worktrees, claim files before editing, and coordinate through a shared inbox.
 
 ## Quick start
 

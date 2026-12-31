@@ -13,7 +13,7 @@ use std::{
 
 type Outcome<T> = Result<T, String>;
 
-const HELP: &str = "Agent Project Workflow
+const HELP: &str = "Crewtree
   attach [AGENT]
   init
   status

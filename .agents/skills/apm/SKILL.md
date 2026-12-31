@@ -1,6 +1,6 @@
 ---
 name: apm
-description: Use Agent Project Workflow (APM) to coordinate agents on a shared Git project. Use when claiming files, checking agent messages, or publishing from an assigned APM worktree.
+description: Use Crewtree (the apm command) to coordinate agents on a shared Git project. Use when claiming files, checking agent messages, or publishing from an assigned APM worktree.
 ---
 
 # APM
