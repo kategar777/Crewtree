@@ -174,3 +174,8 @@ Use the [APM skill](.agents/skills/apm/SKILL.md) for Codex agents or the short a
 ## License
 
 [MIT](LICENSE).
+
+## Contributors
+
+- [kategar777](https://github.com/kategar777)
+- [Enderman9990](https://github.com/Enderman9990)
