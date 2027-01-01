@@ -299,13 +299,19 @@ fn left_behind(tree: &Path, now: &str) -> Result<BTreeSet<String>> {
         let inside = tree.join(path);
         let edited = if inside.join(".git").exists() {
             let args = [
+                "-c",
+                "core.autocrlf=true",
                 "status",
                 "--porcelain",
                 "--ignored",
                 "--untracked-files=normal",
                 "--ignore-submodules=none",
             ];
-            !git::git(&inside, &args, None)?.is_empty()
+            let dirty =
+                |args: &[&str]| -> Result<bool> { Ok(!git::git(&inside, args, None)?.is_empty()) };
+            // A submodule may have been checked out with either line ending, so
+            // it was edited only if it differs whichever way it is read.
+            dirty(&args[2..])? && dirty(&args)?
         } else {
             // Never checked out, so anything in it was put there.
             std::fs::read_dir(&inside).is_ok_and(|mut entries| entries.next().is_some())
@@ -531,6 +537,19 @@ mod tests {
         add_worktree(root, &base, &tree).unwrap();
         assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
         git(&tree, &["-c", allow, "submodule", "update", "--init", "-q"]);
+        assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
+        // Git for Windows checks files out with CRLF unless told otherwise.
+        git(&tree, &["submodule", "deinit", "-q", "-f", "sub"]);
+        let crlf = ["-c", "core.autocrlf=true", "-c", allow];
+        git(
+            &tree,
+            &[&crlf[..], &["submodule", "update", "--init", "-q"]].concat(),
+        );
+        let file = tree.join("sub/a.txt");
+        let checked_out = fs::read(&file).unwrap();
+        assert!(checked_out.ends_with(b"\r\n"));
+        // A new timestamp makes git read the file again, as it may on its own.
+        fs::write(&file, checked_out).unwrap();
         assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
         fs::write(tree.join("sub/a.txt"), "agent\n").unwrap();
         assert_eq!(apply_worktree(&tree, &base, root).unwrap(), ["sub"]);
