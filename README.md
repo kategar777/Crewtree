@@ -1,8 +1,8 @@
 # MultiHarness
 
-![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/Crewtree/app/docs/media/multiharness.gif)
+![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/MultiHarness/app/docs/media/multiharness.gif)
 
-[Watch the video with sound (MP4)](https://github.com/kategar777/Crewtree/blob/app/docs/media/multiharness.mp4) · [Download the desktop app](https://github.com/kategar777/Crewtree/releases) (source on the [app branch](https://github.com/kategar777/Crewtree/tree/app))
+[Watch the video with sound (MP4)](https://github.com/kategar777/MultiHarness/blob/app/docs/media/multiharness.mp4) · [Download the desktop app](https://github.com/kategar777/MultiHarness/releases) (source on the [app branch](https://github.com/kategar777/MultiHarness/tree/app))
 
 MultiHarness is a Rust command-line tool, run as `apm`. Agents work on the same Git project in separate worktrees, claim files before editing, and coordinate through a shared inbox.
 
