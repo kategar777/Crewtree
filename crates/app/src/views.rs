@@ -94,9 +94,11 @@ impl Render for App {
             this.sidebar = !this.sidebar;
             cx.notify();
         })
+        .occlude()
         .p_1()
         .child(icon("sidebar-simple", 18., color::soft()));
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -122,10 +124,14 @@ impl Render for App {
                                     .clone()
                                     .unwrap_or_else(|| format!("Update to {}", update.version));
                                 bar.child(
-                                    button("update", cx, |this, _, cx| this.install_update(cx))
-                                        .px_2()
-                                        .text_color(color::claude())
-                                        .child(words),
+                                    button("update", cx, |this, _, cx| {
+                                        this.update_popup = true;
+                                        cx.notify();
+                                    })
+                                    .occlude()
+                                    .px_2()
+                                    .text_color(color::claude())
+                                    .child(words),
                                 )
                             })
                             .when_some(
@@ -175,6 +181,7 @@ impl Render for App {
                             }),
                     ),
             )
+            .children(self.update_popup_view(cx))
     }
 }
 
@@ -365,7 +372,10 @@ impl App {
                         .child(heading.clone()),
                 ))
                 .children(error)
-                .child(column().child(self.composer(cx)))
+                .child(anim::appear(
+                    "first-composer",
+                    column().child(self.composer(cx)),
+                ))
                 .into_any_element();
         };
         let changed = self.changes.get(&chat.id).map(Vec::len);
@@ -481,8 +491,9 @@ impl App {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .text_color(color::soft())
                             .child(
                                 button("folder", cx, |this, _, cx| {
@@ -491,7 +502,7 @@ impl App {
                                 .h(px(30.))
                                 .px_2()
                                 .child(icon("folder", 16., color::soft()))
-                                .child(project.clone()),
+                                .child(div().max_w(px(160.)).truncate().child(project.clone())),
                             )
                             .child(
                                 button("approvals", cx, |this, _, cx| this.cycle_approvals(cx))
@@ -558,6 +569,97 @@ impl App {
             Some(Menu::Swarm) => 4,
             _ => 0,
         }
+    }
+
+    fn update_popup_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if !self.update_popup {
+            return None;
+        }
+        let note = self.update_note.clone();
+        let (title, words) = match (&self.update, &note) {
+            (Some(found), None) => (
+                format!("MultiHarness {} is out", found.version),
+                format!("You have {}.", env!("CARGO_PKG_VERSION")),
+            ),
+            (Some(found), Some(note)) => (format!("Updating to {}", found.version), note.clone()),
+            (None, Some(note)) => ("Update ready".to_owned(), note.clone()),
+            (None, None) => return None,
+        };
+        let later = |label: &'static str, cx: &mut Context<App>| {
+            button("update-later", cx, |this, _, cx| {
+                this.update_popup = false;
+                cx.notify();
+            })
+            .h(px(34.))
+            .px_3()
+            .text_color(color::soft())
+            .child(label)
+        };
+        let main =
+            |label: &'static str, cx: &mut Context<App>, click: fn(&mut App, &mut Context<App>)| {
+                clickable("update-main", cx, move |this, _, cx| click(this, cx))
+                    .h(px(34.))
+                    .px_3()
+                    .bg(color::ink())
+                    .text_color(color::bg())
+                    .hover(|style| style.opacity(0.85))
+                    .child(label)
+            };
+        let mut buttons = div().flex().justify_end().items_center().gap_2();
+        buttons = match (&self.update, &note) {
+            (Some(_), None) => {
+                buttons
+                    .child(later("Later", cx))
+                    .child(main("Update now", cx, App::install_update))
+            }
+            (Some(_), Some(_)) => buttons
+                .child(anim::spinner("update-spinner", 18., color::claude()))
+                .child(later("Hide", cx)),
+            _ if self.restart.is_some() => {
+                buttons
+                    .child(later("Later", cx))
+                    .child(main("Restart now", cx, App::restart_app))
+            }
+            _ => buttons.child(later("Close", cx)),
+        };
+        let card = div()
+            .w(px(380.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(px(16.))
+            .bg(color::pop())
+            .border_1()
+            .border_color(color::line())
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .child(div().text_color(color::soft()).child(words))
+            .child(buttons);
+        // Stops short of the title bar, so the window can still be moved and closed.
+        Some(
+            div()
+                .absolute()
+                .top(px(44.))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .occlude()
+                .child(anim::fade(
+                    "update-shade",
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui_kit::rgba(0x0000_0099))
+                        .child(anim::appear("update-card", card)),
+                )),
+        )
     }
 
     fn header_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -806,7 +908,10 @@ impl App {
             }
             body = body.child(div().mt_2().text_color(color::faint()).child(title));
             for task in found.take(50) {
-                body = body.child(self.task_view(task, cx));
+                body = body.child(anim::appear(
+                    format!("task-{title}-{}", task.id),
+                    self.task_view(task, cx),
+                ));
             }
         }
         if tasks.is_empty() {
@@ -1247,7 +1352,9 @@ impl App {
             );
         for (index, change) in changes.iter().take(shown).enumerate() {
             let name = change.path.rsplit('/').next().unwrap_or(&change.path);
-            card = card.child(
+            card = card.child(anim::cascade(
+                format!("changed-row-{index}"),
+                index,
                 button(("changed", index), cx, |this, _, cx| {
                     this.panel = Some(Panel::Changes);
                     cx.notify();
@@ -1257,7 +1364,7 @@ impl App {
                 .child(icon("code", 14., color::faint()))
                 .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
                 .child(counts(change.added, change.removed)),
-            );
+            ));
         }
         if changes.len() > 3 {
             let more = if all {

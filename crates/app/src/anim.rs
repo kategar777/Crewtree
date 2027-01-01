@@ -32,6 +32,14 @@ pub fn appear(key: impl Into<String>, child: impl IntoElement) -> impl IntoEleme
         })
 }
 
+/// Fades in over whatever is behind.
+pub fn fade(key: impl Into<String>, child: impl IntoElement) -> impl IntoElement {
+    div()
+        .size_full()
+        .child(child)
+        .with_animation(id(key), once(220), |el, t| el.opacity(t))
+}
+
 /// Like `appear`, but each later `place` in a list starts a little after.
 pub fn cascade(key: impl Into<String>, place: usize, child: impl IntoElement) -> impl IntoElement {
     let wait = 30. * place.min(12) as f32;

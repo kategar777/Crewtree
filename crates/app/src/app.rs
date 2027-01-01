@@ -169,6 +169,10 @@ pub struct App {
     pub update: Option<Update>,
     /// What installing it is doing.
     pub update_note: Option<String>,
+    /// Whether the update window is open.
+    pub update_popup: bool,
+    /// The program to start again once it has been replaced.
+    pub restart: Option<std::path::PathBuf>,
     pub commands: Vec<SlashCommand>,
     pub models: Vec<Model>,
     /// Per chat: the commands and subagents it has run since the app opened.
@@ -242,6 +246,8 @@ impl App {
             swarm: SwarmMode::Off,
             update: None,
             update_note: None,
+            update_popup: false,
+            restart: None,
             commands: Vec::new(),
             models: Vec::new(),
             tasks: HashMap::new(),
@@ -358,6 +364,7 @@ impl App {
             // Being offline or rate limited is not worth an error on screen.
             if let Ok(Ok(found)) = check.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.update_popup = found.is_some();
                     this.update = found;
                     cx.notify();
                 });
@@ -370,12 +377,19 @@ impl App {
         let Some(found) = self.update.clone() else {
             return;
         };
+        if self.update_note.is_some() {
+            return;
+        }
         let how = Install::current();
         if how == Install::Manual {
             cx.open_url(&found.page);
             return;
         }
         self.update_note = Some("Downloading\u{2026}".to_owned());
+        let target = match &how {
+            Install::Swap(path) => Some(path.clone()),
+            _ => None,
+        };
         let install = self
             .runtime
             .spawn(async move { update::install(&found, &how).await });
@@ -386,6 +400,7 @@ impl App {
                     Ok((note, open)) => {
                         this.update_note = Some(note);
                         this.update = None;
+                        this.restart = target;
                         if let Some(file) = open {
                             cx.open_with_system(&file);
                         }
@@ -400,6 +415,21 @@ impl App {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Starts the new version and closes this one.
+    pub fn restart_app(&mut self, cx: &mut Context<Self>) {
+        let Some(program) = self.restart.as_ref() else {
+            return;
+        };
+        match std::process::Command::new(program).spawn() {
+            Ok(_) => cx.quit(),
+            Err(error) => {
+                self.error = Some(format!("Couldn't restart: {error}"));
+                self.update_popup = false;
+                cx.notify();
+            }
+        }
     }
 
     fn model_setting(&self) -> String {
