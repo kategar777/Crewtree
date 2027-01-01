@@ -1,6 +1,6 @@
-# Crewtree
+# MultiHarness
 
-When working in a project managed by Crewtree, use your assigned agent name and worktree. Run these commands from that worktree. Replace uppercase placeholders with the values for your task.
+When working in a project managed by MultiHarness, use your assigned agent name and worktree. Run these commands from that worktree. Replace uppercase placeholders with the values for your task.
 
 - Claim each file before editing with `agent_project_workflow claim AGENT PATH`. If someone owns it, move to another file or message the owner. Claim both paths for a rename.
 - Send a concise handoff or question with `agent_project_workflow send AGENT "MESSAGE" --to OWNER`.

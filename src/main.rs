@@ -13,7 +13,7 @@ use std::{
 
 type Outcome<T> = Result<T, String>;
 
-const HELP: &str = "Crewtree
+const HELP: &str = "MultiHarness
   attach [AGENT]
   init
   status
