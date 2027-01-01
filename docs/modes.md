@@ -26,7 +26,7 @@ Pick **Plan**, **Limited** or **Full** by the message box. The mode can't change
 
 **Claude Code project files.** In Plan, Limited and swarm planner and worker runs, Claude Code gets `--setting-sources user`. A repository's `.claude` settings, hooks, `.mcp.json` servers and project slash commands don't load, and project skills and agents likely don't either. MultiHarness reads the project's `CLAUDE.md` files and their imports itself, from inside the project only, and passes them in. Full access still loads project settings, so **use it only on repositories you trust**.
 
-**Git.** MultiHarness's own git calls ignore the fsmonitor, hooks, textconv and filters set in a repository's config (a filter you also set globally keeps your version). This needs git 2.26 or newer.
+**Git.** MultiHarness's own git calls ignore the fsmonitor, hooks, textconv and filters set in a repository's config (a filter you also set globally keeps your version). This needs git 2.26 or newer. A repository whose own config has git-lfs extension, custom-transfer or standalone-agent settings is refused, because those run commands. If the project folder is your home folder or above it, no `CLAUDE.md` is read in Plan and Limited.
 
 **Codex** settings (`thread_params` in `rpc.rs`):
 

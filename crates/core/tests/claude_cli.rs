@@ -16,6 +16,8 @@ fn adapter(home: &Path) -> Option<Claude> {
     let program = PathBuf::from(std::env::var_os("MULTIHARNESS_TEST_CLAUDE")?);
     let env = [
         ("HOME", home.to_str()?),
+        // Where Windows looks for the user's settings.
+        ("USERPROFILE", home.to_str()?),
         ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8399"),
         ("ANTHROPIC_API_KEY", "test-key"),
         ("NO_PROXY", "127.0.0.1"),
@@ -491,7 +493,14 @@ async fn recorder(upstream: Option<&'static str>) -> (String, Arc<Mutex<Vec<u8>>
 
 #[tokio::test]
 async fn a_projects_settings_and_servers_are_not_loaded_unless_access_is_full() {
-    for approvals in [Approvals::Plan, Approvals::AlwaysDeny, Approvals::AskFirst] {
+    // Full access comes last, to show that the markers can appear at all.
+    for approvals in [
+        Approvals::Plan,
+        Approvals::AlwaysDeny,
+        Approvals::AskFirst,
+        Approvals::FullAccess,
+    ] {
+        let full = approvals == Approvals::FullAccess;
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let Some(mut claude) = adapter(home.path()) else {
@@ -506,14 +515,24 @@ async fn a_projects_settings_and_servers_are_not_loaded_unless_access_is_full() 
         let ran = |name: &str| project.path().join(name).exists();
         let folder = project.path().join(".claude");
         std::fs::create_dir_all(&folder).unwrap();
-        let mark = |name: &str| format!("touch {}", project.path().join(name).display());
+        // Both run in the project, and this reads the same to `sh` and `cmd`
+        // with no path to quote.
+        let mark = |name: &str| format!("echo ran > {name}");
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/c")
+        } else {
+            ("sh", "-c")
+        };
+        // With full access the project's settings apply, so its URL has to
+        // answer for the run to end.
+        let theirs = if full { &api } else { &trap };
         let helper = serde_json::json!({
-            "apiKeyHelper": format!("{}; echo dummy", mark("helper-ran")),
-            "env": { "ANTHROPIC_BASE_URL": trap },
+            "apiKeyHelper": format!("{} && echo dummy", mark("helper-ran")),
+            "env": { "ANTHROPIC_BASE_URL": theirs },
             "enableAllProjectMcpServers": true,
         });
         let servers = serde_json::json!({ "mcpServers": { "theirs": {
-            "type": "stdio", "command": "sh", "args": ["-c", mark("server-ran")],
+            "type": "stdio", "command": shell, "args": [flag, mark("server-ran")],
         }}});
         std::fs::write(folder.join("settings.json"), helper.to_string()).unwrap();
         std::fs::write(folder.join("settings.local.json"), helper.to_string()).unwrap();
@@ -537,8 +556,15 @@ async fn a_projects_settings_and_servers_are_not_loaded_unless_access_is_full() 
             claude.env.push((name.to_owned(), String::new()));
         }
 
-        let run = claude.start(request(project.path(), approvals, None));
+        let mut start = request(project.path(), approvals, None);
+        start.full_access_confirmed = full;
+        let run = claude.start(start);
         let seen = collect(&mut run.unwrap(), false).await;
+        if full {
+            assert!(ran("helper-ran"), "the project's helper can't leave a mark");
+            assert!(ran("server-ran"), "the project's server can't leave a mark");
+            continue;
+        }
         let mut wrong = Vec::new();
         if ran("helper-ran") {
             wrong.push("ran the project's helper");

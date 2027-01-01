@@ -296,31 +296,45 @@ fn left_behind(tree: &Path, now: &str) -> Result<BTreeSet<String>> {
         if !info.starts_with("160000") {
             continue;
         }
-        let inside = tree.join(path);
-        let edited = if inside.join(".git").exists() {
-            let args = [
-                "-c",
-                "core.autocrlf=true",
-                "status",
-                "--porcelain",
-                "--ignored",
-                "--untracked-files=normal",
-                "--ignore-submodules=none",
-            ];
-            let dirty =
-                |args: &[&str]| -> Result<bool> { Ok(!git::git(&inside, args, None)?.is_empty()) };
-            // A submodule may have been checked out with either line ending, so
-            // it was edited only if it differs whichever way it is read.
-            dirty(&args[2..])? && dirty(&args)?
-        } else {
-            // Never checked out, so anything in it was put there.
-            std::fs::read_dir(&inside).is_ok_and(|mut entries| entries.next().is_some())
-        };
-        if edited {
+        if submodule_edited(&tree.join(path))? {
             left.insert(path.to_owned());
         }
     }
     Ok(left)
+}
+
+/// Whether a submodule, or one inside it, holds anything of its own.
+fn submodule_edited(inside: &Path) -> Result<bool> {
+    if !inside.join(".git").exists() {
+        // Never checked out, so anything in it was put there.
+        return Ok(std::fs::read_dir(inside).is_ok_and(|mut entries| entries.next().is_some()));
+    }
+    let args = [
+        "-c",
+        "core.autocrlf=true",
+        "status",
+        "--porcelain",
+        "--ignored",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ];
+    let dirty = |args: &[&str]| -> Result<bool> { Ok(!git::git(inside, args, None)?.is_empty()) };
+    // A submodule may have been checked out with either line ending, so
+    // it was edited only if it differs whichever way it is read.
+    if dirty(&args[2..])? && dirty(&args)? {
+        return Ok(true);
+    }
+    // Status says nothing of ignored files in the submodules below.
+    let entries = git::git(inside, &["ls-files", "-s", "-z"], None)?;
+    for entry in String::from_utf8_lossy(&entries).split('\0') {
+        if let Some((info, path)) = entry.split_once('\t')
+            && info.starts_with("160000")
+            && submodule_edited(&inside.join(path))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Removes a separate copy, with whatever is in it. `tree` may be a folder
@@ -552,6 +566,35 @@ mod tests {
         fs::write(&file, checked_out).unwrap();
         assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
         fs::write(tree.join("sub/a.txt"), "agent\n").unwrap();
+        assert_eq!(apply_worktree(&tree, &base, root).unwrap(), ["sub"]);
+    }
+
+    #[test]
+    fn ignored_files_in_a_nested_submodule_of_the_copy_are_named() {
+        let allow = "protocol.file.allow=always";
+        let (inner, mid) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (inner, mid) = (inner.path(), mid.path());
+        git(inner, &["init", "-q"]);
+        fs::write(inner.join(".gitignore"), "*.log\n").unwrap();
+        git(inner, &["add", "-A"]);
+        git(inner, &["commit", "-qm", "inner"]);
+        git(mid, &["init", "-q"]);
+        let from = inner.to_str().unwrap();
+        git(mid, &["-c", allow, "submodule", "add", "-q", from, "n"]);
+        git(mid, &["commit", "-qm", "mid"]);
+        let (folder, _) = project();
+        let root = folder.path();
+        let from = mid.to_str().unwrap();
+        git(root, &["-c", allow, "submodule", "add", "-q", from, "sub"]);
+        git(root, &["commit", "-qm", "sub"]);
+        let base = checkpoint(root, "test").unwrap().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let tree = away.path().join("copy");
+        add_worktree(root, &base, &tree).unwrap();
+        let update = ["submodule", "update", "--init", "--recursive", "-q"];
+        git(&tree, &[&["-c", allow][..], &update].concat());
+        assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
+        fs::write(tree.join("sub/n/x.log"), "secret").unwrap();
         assert_eq!(apply_worktree(&tree, &base, root).unwrap(), ["sub"]);
     }
 

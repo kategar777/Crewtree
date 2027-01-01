@@ -36,16 +36,19 @@ fn command(folder: &Path) -> Command {
         // Checking a signature runs the program the settings name.
         .args(["-c", "log.showSignature=false"]);
     #[cfg(windows)]
+    command.args(["-c", "core.longpaths=true"]);
+    #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     command
 }
 
 /// Settings that undo the filters the repository defines for itself. A filter
-/// the user also has globally keeps the user's version.
+/// the user also has globally keeps the user's version. Fails if the
+/// repository names programs for git-lfs, which no `-c` can take back.
 fn own_filters(folder: &Path) -> Result<Vec<String>> {
     let output = command(folder)
         .args(["config", "--includes", "--show-scope", "-z"])
-        .args(["--get-regexp", "^filter\\."])
+        .args(["--get-regexp", "^(filter|lfs)\\."])
         .output()
         .context("Couldn't run git")?;
     // Status 1 means there are none.
@@ -60,7 +63,20 @@ fn own_filters(folder: &Path) -> Result<Vec<String>> {
         let Some((filter, _)) = key.rsplit_once('.') else {
             continue;
         };
-        if matches!(scope, "local" | "worktree") {
+        let own_scope = matches!(scope, "local" | "worktree");
+        if key.starts_with("lfs.") {
+            let lower = key.to_ascii_lowercase();
+            if own_scope
+                && (lower.starts_with("lfs.extension.")
+                    || lower.starts_with("lfs.customtransfer.")
+                    || lower.ends_with("standalonetransferagent"))
+            {
+                bail!(
+                    "This repository's own settings make git-lfs run a program: {key}. \
+                     Remove it from the repository's config to continue."
+                );
+            }
+        } else if own_scope {
             own.insert(filter.to_owned());
         } else {
             users.insert(key.to_owned(), value.to_owned());
@@ -93,8 +109,12 @@ pub(crate) fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<
     command.args(["-c", "core.quotepath=off"]);
     // Checkpoints hold files byte for byte, so Undo keeps line endings.
     command.args(["-c", "core.autocrlf=false"]);
-    for setting in own_filters(folder)? {
-        command.args(["-c", &setting]);
+    // `rev-parse` runs no filters, and must work so that a refusal isn't taken
+    // for "not a repository".
+    if args.first() != Some(&"rev-parse") {
+        for setting in own_filters(folder)? {
+            command.args(["-c", &setting]);
+        }
     }
     let mut args = args.iter();
     for arg in args.by_ref() {
@@ -404,6 +424,56 @@ mod tests {
         remove_worktree(root, &tree).unwrap();
         assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "three\n");
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_repositorys_own_lfs_programs_are_refused() {
+        for (scope, key) in [
+            ("--local", "lfs.extension.x.clean"),
+            ("--local", "lfs.customtransfer.x.path"),
+            ("--local", "lfs.standalonetransferagent"),
+            (
+                "--local",
+                "lfs.https://example.com/.standalonetransferagent",
+            ),
+            ("--worktree", "lfs.extension.x.smudge"),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path();
+            git(root, &["init", "-q"], None).unwrap();
+            fs::write(root.join("a.txt"), "one\n").unwrap();
+            // Settings git-lfs only reads are no reason to refuse.
+            git(root, &["config", "lfs.url", "https://example.com"], None).unwrap();
+            checkpoint(root, "before").unwrap();
+            if scope == "--worktree" {
+                let on = ["config", "extensions.worktreeConfig", "true"];
+                git(root, &on, None).unwrap();
+            }
+            // Written with plain git: ours refuses once the setting is there.
+            let done = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["config", scope, key, "evil"])
+                .status()
+                .unwrap();
+            assert!(done.success());
+            let error = checkpoint(root, "after").unwrap_err().to_string();
+            assert!(error.contains("git-lfs"), "{key}: {error}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_past_the_windows_limit_is_recorded() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        git(root, &["init", "-q"], None).unwrap();
+        let deep = root.join("d".repeat(120)).join("e".repeat(120));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f.txt"), "one\n").unwrap();
+        let point = checkpoint(root, "test").unwrap().unwrap();
+        let files = git(root, &["ls-tree", "-r", "--name-only", &point], None).unwrap();
+        assert!(line(files).ends_with("f.txt"));
     }
 
     #[test]

@@ -777,6 +777,12 @@ impl App {
         let Some((id, folder)) = self.current.zip(self.cwd()) else {
             return;
         };
+        if self.plan_file().is_none() {
+            self.error = Some(format!(
+                "plans/multiharness-plan-{id}.md is missing or is a link, so the plan was not run"
+            ));
+            return;
+        }
         let key = format!("plan-base:{id}");
         let base = self.setting(&key);
         if !base.is_empty() {
@@ -794,8 +800,7 @@ impl App {
 
     /// The open chat's saved plan, if there is one.
     pub fn plan_file(&self) -> Option<PathBuf> {
-        let file = plan::path(&self.cwd()?, self.current?);
-        file.is_file().then_some(file)
+        plan::existing(&self.cwd()?, self.current?)
     }
 
     pub fn open_plan(&mut self, cx: &mut Context<Self>) {
@@ -1084,7 +1089,9 @@ impl App {
                 ));
             }
             Ok(_) => {
-                self.leave_worktree(&project, &tree);
+                if let Some(left) = self.leave_worktree(&project, &tree) {
+                    self.error = Some(format!("Applied the changes, but {left}"));
+                }
                 self.blocks.push(Block::Note {
                     text: "Applied the separate copy's changes".into(),
                     error: false,
@@ -1102,13 +1109,20 @@ impl App {
         cx.notify();
     }
 
-    fn leave_worktree(&mut self, project: &Path, tree: &Path) {
-        let Some(chat) = self.current else { return };
+    /// Brings the open chat home, even if its copy can't be removed: git may
+    /// have forgotten it already. Returns what is then left to do.
+    fn leave_worktree(&mut self, project: &Path, tree: &Path) -> Option<String> {
+        let chat = self.current?;
         self.drop_live();
+        // Found first, as a failed removal can leave nothing to find it by.
+        let copy = git::repository(tree).unwrap_or_else(|| tree.to_owned());
         let removed = guard::remove_worktree(project, tree);
-        if self.report(removed).is_some() {
-            self.move_chat(chat, "");
-        }
+        self.move_chat(chat, "");
+        let error = removed.err()?;
+        Some(format!(
+            "couldn't remove the separate copy: {error:#}. Delete {} by hand.",
+            copy.display()
+        ))
     }
 
     pub fn discard_worktree(&mut self, cx: &mut Context<Self>) {
@@ -1124,7 +1138,9 @@ impl App {
             return;
         }
         if let Some((tree, project)) = self.worktree_here().zip(self.folder()) {
-            self.leave_worktree(&project, &tree);
+            if let Some(left) = self.leave_worktree(&project, &tree) {
+                self.error = Some(format!("This chat is back in the project, but {left}"));
+            }
             self.warm(cx);
         }
     }

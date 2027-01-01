@@ -446,14 +446,30 @@ const MAX_MEMORY: u64 = 100_000;
 
 /// The project's CLAUDE.md files and what they `@` import, read here because the
 /// CLI skips them along with the project's settings. Only text is taken, and
-/// only from files inside the project.
+/// only from files inside the project. The home folder is never the project, as
+/// its `.claude` folder holds the login token.
 fn memory(cwd: &Path) -> String {
+    let dirs = directories::BaseDirs::new();
+    memory_in(cwd, dirs.as_ref().map(directories::BaseDirs::home_dir))
+}
+
+fn memory_in(cwd: &Path, home: Option<&Path>) -> String {
     let Ok(cwd) = cwd.canonicalize() else {
         return String::new();
     };
+    let home = home.and_then(|home| home.canonicalize().ok());
+    let holds_home = |folder: &Path| home.as_ref().is_some_and(|home| home.starts_with(folder));
+    if holds_home(&cwd) {
+        return String::new();
+    }
+    let private = home.as_ref().map(|home| {
+        let folder = home.join(".claude");
+        folder.canonicalize().unwrap_or(folder)
+    });
     let root = cwd
         .ancestors()
         .find(|folder| folder.join(".git").exists())
+        .filter(|folder| !holds_home(folder))
         .unwrap_or(&cwd);
     let mut wanted: Vec<PathBuf> = cwd
         .ancestors()
@@ -472,18 +488,24 @@ fn memory(cwd: &Path) -> String {
         let Ok(path) = path.canonicalize() else {
             continue;
         };
-        if !path.starts_with(root) || !path.is_file() || !read.insert(path.clone()) {
+        if !path.starts_with(root)
+            || private.as_ref().is_some_and(|p| path.starts_with(p))
+            || !path.is_file()
+            || !read.insert(path.clone())
+        {
             continue;
         }
-        let mut content = String::new();
+        let mut bytes = Vec::new();
         let file = std::fs::File::open(&path);
         if file
-            .and_then(|file| file.take(left).read_to_string(&mut content))
+            .and_then(|file| file.take(left).read_to_end(&mut bytes))
             .is_err()
         {
             continue;
         }
-        left -= content.len() as u64;
+        left -= bytes.len() as u64;
+        // The cap can split a character, and not every file is UTF-8.
+        let content = String::from_utf8_lossy(&bytes);
         let folder = path.parent().unwrap_or(root);
         let imports = content
             .split_whitespace()
@@ -494,6 +516,9 @@ fn memory(cwd: &Path) -> String {
             "\n\nProject instructions from {}:\n{content}",
             path.display()
         );
+        if left == 0 {
+            break;
+        }
     }
     text
 }
@@ -525,6 +550,7 @@ fn settings(helper: &Path, config: &Path) -> Value {
         "NotebookEdit",
         "WebFetch",
         "WebSearch",
+        "Monitor",
     ];
     json!({ "disableAllHooks": false, "disableSkillShellExecution": true,
         "permissions": { "ask": ask }, "hooks": {
@@ -775,6 +801,58 @@ mod tests {
         let text = memory(project.path());
         assert_eq!(text.matches("kumquat").count(), 1);
         assert!(!text.contains("hunter2"));
+    }
+
+    #[test]
+    fn memory_never_takes_the_home_folder_as_the_root() {
+        let above = tempfile::tempdir().unwrap();
+        let home = above.path().join("home");
+        let project = home.join("code/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), "hunter2").unwrap();
+        std::fs::write(home.join("CLAUDE.md"), "papaya").unwrap();
+        let import = "kumquat @../../.claude/.credentials.json";
+        std::fs::write(project.join("CLAUDE.md"), import).unwrap();
+        for repository in [&home, &above.path().to_path_buf()] {
+            std::fs::create_dir(repository.join(".git")).unwrap();
+            let text = memory_in(&project, Some(&home));
+            assert!(text.contains("kumquat"));
+            assert!(!text.contains("hunter2"));
+            assert!(!text.contains("papaya"));
+            std::fs::remove_dir(repository.join(".git")).unwrap();
+        }
+        std::fs::write(home.join("CLAUDE.md"), "@.claude/.credentials.json").unwrap();
+        for folder in [home.as_path(), above.path()] {
+            assert_eq!(memory_in(folder, Some(&home)), "");
+        }
+    }
+
+    #[test]
+    fn memory_never_reads_the_home_claude_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "hunter2").unwrap();
+        assert_eq!(memory_in(&project, Some(home.path())), "");
+    }
+
+    #[test]
+    fn memory_keeps_text_that_is_not_whole_utf8() {
+        let project = tempfile::tempdir().unwrap();
+        let mut long = "a".repeat(usize::try_from(MAX_MEMORY).unwrap() - 1);
+        long.push('é');
+        std::fs::write(project.path().join("CLAUDE.md"), long).unwrap();
+        assert!(memory_in(project.path(), None).contains("aaaa"));
+        std::fs::write(project.path().join("CLAUDE.md"), b"kumquat \xff").unwrap();
+        assert!(memory_in(project.path(), None).contains("kumquat"));
+    }
+
+    #[test]
+    fn monitor_is_asked_about() {
+        let settings = settings(Path::new("helper"), Path::new("config"));
+        let ask = settings["permissions"]["ask"].as_array().unwrap();
+        assert!(ask.contains(&json!("Monitor")));
     }
 
     #[test]

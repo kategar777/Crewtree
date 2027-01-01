@@ -25,6 +25,13 @@ fn refuse_links(folder: &Path, chat: i64) -> Result<()> {
     Ok(())
 }
 
+/// The chat's plan, if it is a real file and not reached through a link.
+pub fn existing(folder: &Path, chat: i64) -> Option<PathBuf> {
+    let file = path(folder, chat);
+    refuse_links(folder, chat).ok()?;
+    file.is_file().then_some(file)
+}
+
 /// Writes the chat's plan, replacing its earlier one.
 pub fn save(folder: &Path, chat: i64, task: &str, plan: &str) -> Result<PathBuf> {
     refuse_links(folder, chat)?;
@@ -142,5 +149,31 @@ mod tests {
         assert!(save(root, 1, "t", "p").is_err());
         assert!(adopt(root, &base, 1).is_err());
         assert_eq!(fs::read_dir(away.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_a_real_plan_file_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        assert_eq!(existing(root, 1), None);
+        let file = save(root, 1, "t", "p").unwrap();
+        assert_eq!(existing(root, 1), Some(file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_plan_is_never_read() {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let away = tempfile::tempdir().unwrap();
+        let real = save(away.path(), 1, "t", "p").unwrap();
+        symlink(away.path().join("plans"), root.join("plans")).unwrap();
+        assert_eq!(existing(root, 1), None);
+
+        fs::remove_file(root.join("plans")).unwrap();
+        fs::create_dir(root.join("plans")).unwrap();
+        symlink(real, path(root, 1)).unwrap();
+        assert_eq!(existing(root, 1), None);
     }
 }
