@@ -2,7 +2,7 @@
 
 ![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/MultiHarness/app/docs/media/multiharness.gif)
 
-[Watch the video with sound (MP4)](https://github.com/kategar777/MultiHarness/blob/app/docs/media/multiharness.mp4)
+[Watch the video with sound (MP4)](https://cdn.jsdelivr.net/gh/kategar777/MultiHarness@app/docs/media/multiharness.mp4)
 
 A lightweight desktop app for Windows, macOS and Linux that runs coding tasks on Claude Code, Codex and Antigravity from one window. It is written in Rust.
 
