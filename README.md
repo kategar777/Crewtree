@@ -33,19 +33,19 @@ Linux needs the packages listed in [.github/workflows/build.yml](.github/workflo
 
 ## Working on it
 
-Agents share this repo through [Agent Project Workflow](https://apm.dgps.dev) (APM). It runs on Linux or in WSL and needs Git, curl and Rust 1.89 or newer.
+Agents share this repo through [Dibs](https://kategar.click/dibs) (Dibs). It runs on Linux or in WSL and needs Git, curl and Rust 1.89 or newer.
 
 Clone the repo inside WSL, then run this from the checkout:
 
 ```sh
-curl -fsS https://apm.dgps.dev/install.sh | bash -s -- claude
-apm attach codex
-apm attach antigravity
+curl -fsS https://raw.githubusercontent.com/kategar777/MultiHarness/main/quickstart/install.sh | bash -s -- claude
+dibs attach codex
+dibs attach antigravity
 ```
 
 Each command prints that agent's worktree path. Start the agent in that folder. Its rules are in [AGENTS.md](AGENTS.md).
 
-Claims, messages and worktrees live inside your clone's `.git` folder, so they are not pushed to GitHub. People on different machines need APM's SSH setup to share them, or can work through branches and pull requests.
+Claims, messages and worktrees live inside your clone's `.git` folder, so they are not pushed to GitHub. People on different machines need Dibs's SSH setup to share them, or can work through branches and pull requests.
 
 ## License
 

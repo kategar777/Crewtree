@@ -2,16 +2,16 @@
 
 Read [docs/plan.md](docs/plan.md) before changing anything.
 
-## Agent Project Workflow
+## Dibs
 
 Use your assigned agent name (`claude`, `codex` or `antigravity`) and work only in your own worktree.
 
-- Claim each file before editing it: `apm claim AGENT PATH`. Claim both paths for a rename.
-- If another agent owns the file, work on something else or message them: `apm send AGENT "MESSAGE" --to OWNER`.
-- Check messages at a natural pause: `apm inbox AGENT --resume --limit 3`. Add `--ack ID` once you have handled them.
-- Commit in your worktree, then run `apm sync AGENT` and `apm publish AGENT`. Release each file afterwards: `apm release AGENT PATH`.
+- Claim each file before editing it: `dibs claim AGENT PATH`. Claim both paths for a rename.
+- If another agent owns the file, work on something else or message them: `dibs send AGENT "MESSAGE" --to OWNER`.
+- Check messages at a natural pause: `dibs inbox AGENT --resume --limit 3`. Add `--ack ID` once you have handled them.
+- Commit in your worktree, then run `dibs sync AGENT` and `dibs publish AGENT`. Release each file afterwards: `dibs release AGENT PATH`.
 
-The full guide is in `.agents/skills/apm/SKILL.md`. `.claude/skills/apm/SKILL.md` is a copy for Claude Code, so change both together.
+The full guide is in `.agents/skills/dibs/SKILL.md`. `.claude/skills/dibs/SKILL.md` is a copy for Claude Code, so change both together.
 
 ## Project rules
 
