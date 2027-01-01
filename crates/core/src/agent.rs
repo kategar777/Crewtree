@@ -41,31 +41,45 @@ impl AgentKind {
     }
 }
 
-/// How a CLI's own permission prompts are answered. None of these skip them.
+/// What the CLI may do. No mode passes a CLI its skip-all-permissions flag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Approvals {
-    /// Every prompt comes to the window.
+    /// Limited access: every prompt comes to the window.
     #[default]
     AskFirst,
-    /// File edits in the project go through; everything else comes to the window.
-    AllowEdits,
-    /// Anything that would prompt is refused.
+    /// Read and plan. Nothing is changed.
+    Plan,
+    /// Full access: the window answers yes to every prompt. Only the user
+    /// can choose it.
+    FullAccess,
+    /// Anything that would prompt is refused. Used by Swarm Mode's workers.
     AlwaysDeny,
 }
 
 impl Approvals {
-    pub const ALL: [Self; 3] = [Self::AskFirst, Self::AllowEdits, Self::AlwaysDeny];
+    /// The modes the user can pick, in the order the button goes through them.
+    pub const ALL: [Self; 3] = [Self::AskFirst, Self::Plan, Self::FullAccess];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::AskFirst => "Ask first",
-            Self::AllowEdits => "Allow edits",
+            Self::AskFirst => "Limited access",
+            Self::Plan => "Plan",
+            Self::FullAccess => "Full access",
             Self::AlwaysDeny => "Always deny",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+
+    /// The answer to a prompt, when the user isn't the one to give it.
+    pub fn answer(self) -> Option<bool> {
+        match self {
+            Self::AskFirst => None,
+            Self::FullAccess => Some(true),
+            Self::Plan | Self::AlwaysDeny => Some(false),
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use gpui_kit::{
     Window, div, px, svg,
 };
 use multiharness_core::activity::Task;
+use multiharness_core::agent::Approvals;
 use multiharness_core::agent::StepKind;
 use multiharness_core::store::{Chat, now};
 use multiharness_core::transcript::Block;
@@ -438,6 +439,11 @@ impl App {
             .map_or_else(|| "Default model".to_owned(), |m| m.name.clone());
         let busy_here = self.running_here().is_some();
         let busy_elsewhere = self.running.is_some() && !busy_here;
+        // Full access stands out, as nothing will be asked.
+        let access_tint = match self.approval_mode {
+            Approvals::FullAccess => color::wait(),
+            _ => color::soft(),
+        };
         let send = if busy_here {
             clickable("stop", cx, |this, _, cx| this.cancel(cx)).child(icon(
                 "stop-fill",
@@ -508,8 +514,12 @@ impl App {
                                 button("approvals", cx, |this, _, cx| this.cycle_approvals(cx))
                                     .h(px(30.))
                                     .px_2()
-                                    .child(icon("shield-check", 16., color::soft()))
-                                    .child(self.approval_mode.name()),
+                                    .child(icon("shield-check", 16., access_tint))
+                                    .child(
+                                        div()
+                                            .text_color(access_tint)
+                                            .child(self.approval_mode.name()),
+                                    ),
                             )
                             .child(
                                 button("commands", cx, |this, _, cx| {

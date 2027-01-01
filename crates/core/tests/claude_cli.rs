@@ -164,3 +164,19 @@ async fn a_second_message_goes_to_the_same_process() {
     assert_eq!(used(&second), used(&first));
     assert!(project.path().join("made-by-agent.txt").exists());
 }
+
+#[tokio::test]
+async fn full_access_never_asks_and_plan_changes_nothing() {
+    for approvals in [Approvals::Plan, Approvals::FullAccess] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let Some(claude) = adapter(home.path()) else {
+            return;
+        };
+        let run = claude.start(request(project.path(), approvals, None));
+        let seen = collect(&mut run.unwrap(), false).await;
+        assert!(seen.asked.is_empty());
+        let made = project.path().join("made-by-agent.txt").exists();
+        assert_eq!(made, approvals == Approvals::FullAccess);
+    }
+}

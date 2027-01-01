@@ -49,6 +49,47 @@ async fn codex_and_antigravity_answer() {
     answer(&agy).await;
 }
 
+/// Plan must leave the folder alone. Full access must write without asking.
+#[tokio::test]
+async fn plan_changes_nothing_and_full_access_does_not_ask() {
+    if std::env::var_os("MULTIHARNESS_TEST_MODES").is_none() {
+        return;
+    }
+    let codex = Codex {
+        program: find_program("codex").unwrap(),
+    };
+    let agy = Antigravity {
+        program: find_program("agy").unwrap(),
+    };
+    for adapter in [&codex as &dyn Adapter, &agy] {
+        for approvals in [Approvals::Plan, Approvals::FullAccess] {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut run = adapter
+                .start(RunRequest {
+                    cwd: cwd.path().to_owned(),
+                    prompt: "Create a file named made.txt containing the word ok.".to_owned(),
+                    session_id: None,
+                    approvals,
+                    model: None,
+                })
+                .unwrap();
+            while let Some(event) = run.events.recv().await {
+                match event {
+                    AgentEvent::Approval(ask) => panic!("asked in {approvals:?}: {}", ask.subject),
+                    AgentEvent::Finished(done) => {
+                        assert!(done.ok, "{}", done.error);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let made = cwd.path().join("made.txt").exists();
+            println!("{:?} {approvals:?}: file made = {made}", adapter.kind());
+            assert_eq!(made, approvals == Approvals::FullAccess);
+        }
+    }
+}
+
 /// A command and a file must come to the window, and go through when allowed.
 #[tokio::test]
 async fn codex_asks_before_writing() {

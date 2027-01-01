@@ -95,15 +95,15 @@ async fn drive(
 
     let (ask, mut questions) = mpsc::unbounded_channel::<Question>();
     let mode = match request.approvals {
-        Approvals::AllowEdits => "acceptEdits",
-        Approvals::AskFirst | Approvals::AlwaysDeny => "manual",
+        Approvals::Plan => "plan",
+        Approvals::AskFirst | Approvals::FullAccess | Approvals::AlwaysDeny => "manual",
     };
     command.args(["--permission-mode", mode]);
     // Both live until the run ends. The file holds the token, so it is private
     // to this user and never passed on a command line.
     let mut _broker = None;
     let mut _config = None;
-    if request.approvals == Approvals::AlwaysDeny {
+    if request.approvals.answer() == Some(false) {
         command.args(["--permission-prompts", "none"]);
     } else {
         let broker = Broker::start(ask).await?;
@@ -158,7 +158,15 @@ async fn drive(
             }
             () = tokio::time::sleep(IDLE), if !busy && background == 0 => break None,
             Some(question) = questions.recv() => {
-                let _ = events.send(AgentEvent::Approval(approval(question, &request.cwd)));
+                let ask = approval(question, &request.cwd);
+                match request.approvals.answer() {
+                    Some(allowed) => {
+                        let _ = ask.reply.send(allowed);
+                    }
+                    None => {
+                        let _ = events.send(AgentEvent::Approval(ask));
+                    }
+                }
             }
             line = lines.next_line() => {
                 let Some(line) = line? else {

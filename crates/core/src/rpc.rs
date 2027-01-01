@@ -140,6 +140,9 @@ fn models(list: &Value, value: &str, name: &str) -> Vec<Model> {
         .collect()
 }
 
+const PLAN_ONLY: &str = "Plan only. Do not create, change or delete any file. \
+    Read what you need, then reply with a plan.";
+
 /// Opens or resumes the conversation. Returns its ID and the model in use.
 async fn open(
     kind: AgentKind,
@@ -162,8 +165,11 @@ async fn open(
         catalog(models(&listed["data"], "model", "displayName"));
         // Read-only with "untrusted" makes anything but safe reading ask first.
         let (policy, sandbox) = match request.approvals {
-            Approvals::AllowEdits => ("on-request", "workspace-write"),
-            Approvals::AskFirst | Approvals::AlwaysDeny => ("untrusted", "read-only"),
+            // Nothing to ask about: the sandbox stops any writing.
+            Approvals::Plan => ("never", "read-only"),
+            Approvals::AskFirst | Approvals::FullAccess | Approvals::AlwaysDeny => {
+                ("untrusted", "read-only")
+            }
         };
         let mut params = json!({"cwd": cwd, "approvalPolicy": policy, "sandbox": sandbox});
         if let Some(model) = &request.model {
@@ -206,8 +212,8 @@ async fn open(
         peer.call("session/set_model", params).await?;
         model.clone_from(chosen);
     }
-    if request.approvals == Approvals::AllowEdits {
-        let params = json!({"sessionId": session, "modeId": "accept-edits"});
+    if request.approvals == Approvals::Plan {
+        let params = json!({"sessionId": session, "modeId": "plan"});
         peer.call("session/set_mode", params).await?;
     }
     Ok((session, model))
@@ -271,6 +277,12 @@ async fn drive(
                 session_id: session.clone(),
                 model: model.clone(),
             });
+            // Codex has no plan mode to switch on, so it is also told.
+            let prompt = if kind == AgentKind::Codex && request.approvals == Approvals::Plan {
+                format!("{PLAN_ONLY}\n\n{prompt}")
+            } else {
+                prompt
+            };
             let input = json!([{"type": "text", "text": prompt}]);
             let id = if kind == AgentKind::Codex {
                 let params = json!({"threadId": session, "input": input});
@@ -377,8 +389,8 @@ fn ask(
         };
         json!({"jsonrpc": "2.0", "id": id, "result": result})
     };
-    if approvals == Approvals::AlwaysDeny {
-        let _ = answer.send(reply(false));
+    if let Some(allowed) = approvals.answer() {
+        let _ = answer.send(reply(allowed));
         return;
     }
     let (send, wait) = oneshot::channel();
