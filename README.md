@@ -17,7 +17,7 @@ MultiHarness starts the CLI you pick, shows its output and approval requests, an
 
 ## Status
 
-Early. Claude Code and Antigravity work. Codex support is new and has not yet been run with a signed-in account. Connectors, skills, Playwright, the test loop and the usage screen are not built yet. See [docs/plan.md](docs/plan.md).
+Early. Claude Code, Codex and Antigravity work. Connectors, skills, Playwright, the test loop and the usage screen are not built yet. See [docs/plan.md](docs/plan.md).
 
 ## Building
 

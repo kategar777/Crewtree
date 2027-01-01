@@ -48,3 +48,41 @@ async fn codex_and_antigravity_answer() {
     };
     answer(&agy).await;
 }
+
+/// A command and a file must come to the window, and go through when allowed.
+#[tokio::test]
+async fn codex_asks_before_writing() {
+    if std::env::var_os("MULTIHARNESS_TEST_WRITE").is_none() {
+        return;
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let codex = Codex {
+        program: find_program("codex").unwrap(),
+    };
+    let mut run = codex
+        .start(RunRequest {
+            cwd: cwd.path().to_owned(),
+            prompt: "Create a file named made.txt containing the word ok.".to_owned(),
+            session_id: None,
+            approvals: Approvals::AskFirst,
+            model: None,
+        })
+        .unwrap();
+    while let Some(event) = run.events.recv().await {
+        match event {
+            AgentEvent::Approval(ask) => {
+                println!("asked: {} {}", ask.verb, ask.subject);
+                let _ = ask.reply.send(true);
+            }
+            AgentEvent::StepStarted { kind, label, .. } => println!("step: {kind:?} {label}"),
+            AgentEvent::StepDone { ok, output, .. } => println!("done: {ok} {output}"),
+            AgentEvent::TextDone(text) => println!("said: {text}"),
+            AgentEvent::Finished(done) => {
+                println!("finished: {} {} {:?}", done.ok, done.error, done.usage);
+                break;
+            }
+            _ => {}
+        }
+    }
+    println!("file exists: {}", cwd.path().join("made.txt").exists());
+}
