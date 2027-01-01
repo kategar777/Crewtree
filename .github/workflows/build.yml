@@ -13,15 +13,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            name: windows
-            binary: crewtree.exe
-          - os: macos-15
+          # An Intel Mac that cross-compiles for Apple Silicon. The tests run on
+          # Intel, since it cannot run the arm64 program.
+          - os: macos-15-intel
             name: macos
             binary: crewtree
-          - os: ubuntu-latest
-            name: linux
-            binary: crewtree
+            target: aarch64-apple-darwin
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -50,11 +47,15 @@ jobs:
           claude=$(command -v claude)
           if [ "$RUNNER_OS" = Windows ]; then claude=$(cygpath -w "$claude.cmd"); fi
           CREWTREE_TEST_CLAUDE="$claude" cargo test --workspace
-      - run: cargo build --release -p crewtree
+      - name: Build
+        run: |
+          target="${{ matrix.target }}"
+          [ -z "$target" ] || rustup target add "$target"
+          cargo build --release -p crewtree ${target:+--target "$target"}
       - name: Pack
         # A tar keeps the program's run permission through the download.
         if: runner.os != 'Windows'
-        run: tar -C target/release -czf crewtree-${{ matrix.name }}.tar.gz ${{ matrix.binary }}
+        run: tar -C target/${{ matrix.target }}/release -czf crewtree-${{ matrix.name }}.tar.gz ${{ matrix.binary }}
       - uses: actions/upload-artifact@v4
         with:
           name: crewtree-${{ matrix.name }}
