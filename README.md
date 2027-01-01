@@ -1,8 +1,8 @@
 # MultiHarness
 
-![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/MultiHarness/app/docs/media/multiharness.gif)
+![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/MultiHarness/e8705a1251b83e32572ba3ea54d87746bc2062d6/docs/media/multiharness.gif)
 
-[Watch the video with sound (MP4)](https://cdn.jsdelivr.net/gh/kategar777/MultiHarness@app/docs/media/multiharness.mp4) · [Download the desktop app](https://github.com/kategar777/MultiHarness/releases) (source on the [app branch](https://github.com/kategar777/MultiHarness/tree/app))
+[Watch the video with sound (MP4)](https://cdn.jsdelivr.net/gh/kategar777/MultiHarness@e8705a1251b83e32572ba3ea54d87746bc2062d6/docs/media/multiharness.mp4) · [Download the desktop app](https://github.com/kategar777/MultiHarness/releases) (source on the [app branch](https://github.com/kategar777/MultiHarness/tree/app))
 
 MultiHarness is a Rust command-line tool, run as `dibs`. Agents work on the same Git project in separate worktrees, claim files before editing, and coordinate through a shared inbox.
 
