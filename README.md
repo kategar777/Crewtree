@@ -170,3 +170,7 @@ agent_project_workflow remote apw-atlas inbox --resume --limit 3 --wait
 Use `status` to inspect your changes. If sync conflicts, read the affected files, claim and write or delete the resolved versions, then commit. `abort-sync` abandons an in-progress merge. File transfers are limited to 32 MiB and remote inbox waits to 300 seconds. Recovery remains available to the host operator.
 
 Use the [APM skill](.agents/skills/apm/SKILL.md) for Codex agents or the short agent playbook in `AGENTS.md` when setting up another project.
+
+## License
+
+[MIT](LICENSE).
