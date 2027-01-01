@@ -2,20 +2,24 @@
 //! Codex through `codex app-server`, Antigravity through `agy acp` (the Agent
 //! Client Protocol). Their permission requests come to the window.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::agent::{
-    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model, Run,
-    RunRequest, StepKind, Totals,
+    Adapter, AgentEvent, AgentKind, Approvals, Cancel, Finished, Model, Run, RunRequest, StepKind,
+    Totals,
 };
+use crate::gate::{self, Call, Effect, Gate, Verdict};
 use crate::process;
 
 /// How long a process with nothing to do is kept for the next message.
@@ -115,6 +119,11 @@ impl Peer {
         let id = self.request(method, params).await?;
         loop {
             let reply = self.read().await?;
+            // Nothing can be asked yet; silence would leave the CLI waiting.
+            if let Some(refusal) = refusal(&reply) {
+                self.write(refusal).await?;
+                continue;
+            }
             if reply["id"] == id && reply.get("method").is_none() {
                 if let Some(error) = reply.get("error") {
                     anyhow::bail!("{}", text(&error["message"]));
@@ -123,6 +132,14 @@ impl Peer {
             }
         }
     }
+}
+
+/// The answer to a request from the CLI that can't be served.
+fn refusal(message: &Value) -> Option<Value> {
+    message.get("method")?;
+    let id = message.get("id")?;
+    let error = json!({"code": -32601, "message": "Not supported"});
+    Some(json!({"jsonrpc": "2.0", "id": id, "error": error}))
 }
 
 fn text(value: &Value) -> String {
@@ -140,8 +157,11 @@ fn models(list: &Value, value: &str, name: &str) -> Vec<Model> {
         .collect()
 }
 
-const PLAN_ONLY: &str = "Plan only. Do not create, change or delete any file. \
-    Read what you need, then reply with a plan.";
+/// The most of one call's parameters or diff that is kept.
+const DETAIL: usize = 20_000;
+
+/// Marks a refusal that carries what the user wants done instead.
+const FEEDBACK: &str = " They said: ";
 
 /// Opens or resumes the conversation. Returns its ID and the model in use.
 async fn open(
@@ -163,15 +183,9 @@ async fn open(
         peer.write(json!({"method": "initialized"})).await?;
         let listed = peer.call("model/list", json!({})).await?;
         catalog(models(&listed["data"], "model", "displayName"));
-        // Read-only with "untrusted" makes anything but safe reading ask first.
-        let (policy, sandbox) = match request.approvals {
-            // Nothing to ask about: the sandbox stops any writing.
-            Approvals::Plan => ("never", "read-only"),
-            Approvals::AskFirst | Approvals::FullAccess | Approvals::AlwaysDeny => {
-                ("untrusted", "read-only")
-            }
-        };
-        let mut params = json!({"cwd": cwd, "approvalPolicy": policy, "sandbox": sandbox});
+        let config = peer.call("config/read", json!({"cwd": cwd})).await?;
+        let mut params = thread_params(request.mode(), &config["config"]["mcp_servers"]);
+        params["cwd"] = json!(cwd);
         if let Some(model) = &request.model {
             params["model"] = json!(model);
         }
@@ -183,6 +197,10 @@ async fn open(
             None => "thread/start",
         };
         let thread = peer.call(method, params).await?;
+        let locked = matches!(request.mode(), Approvals::Plan | Approvals::AlwaysDeny);
+        if locked && thread["sandbox"]["type"] != "readOnly" {
+            anyhow::bail!("Codex didn't start read-only, so nothing was sent to it.");
+        }
         return Ok((text(&thread["thread"]["id"]), text(&thread["model"])));
     }
     peer.call(
@@ -212,11 +230,82 @@ async fn open(
         peer.call("session/set_model", params).await?;
         model.clone_from(chosen);
     }
-    if request.approvals == Approvals::Plan {
-        let params = json!({"sessionId": session, "modeId": "plan"});
+    if let Some(mode) = acp_mode(request.mode(), &opened["modes"])? {
+        let params = json!({"sessionId": session, "modeId": mode});
         peer.call("session/set_mode", params).await?;
     }
     Ok((session, model))
+}
+
+/// A permissions profile of our own. Because it denies reading one path (which
+/// doesn't exist), Codex keeps every command in the sandbox, even one that an
+/// `allow` rule of the user's would otherwise run outside it.
+const LOCKED: &str = "multiharness-readonly";
+
+/// What a Codex thread is opened with. `servers` are the user's MCP servers.
+fn thread_params(mode: Approvals, servers: &Value) -> Value {
+    let servers = servers.as_object().into_iter().flatten();
+    // Plugins and apps bring tools that can't be listed here, so they are off.
+    let mut config = json!({"features.plugins": false, "features.apps": false});
+    match mode {
+        Approvals::Plan | Approvals::AlwaysDeny => {
+            let missing = std::env::temp_dir().join("multiharness-no-such-path");
+            let mut files = json!({":root": "read"});
+            files[missing.to_string_lossy().as_ref()] = json!("deny");
+            config["default_permissions"] = json!(LOCKED);
+            config[format!("permissions.{LOCKED}.filesystem")] = files;
+            config["features.hooks"] = json!(false);
+            config["notify"] = json!([]);
+            config["web_search"] = json!("disabled");
+            for (name, _) in servers {
+                config["mcp_servers"][name] = json!({"enabled": false});
+            }
+            // No "sandbox": it would replace the profile.
+            json!({"approvalPolicy": "never", "config": config})
+        }
+        Approvals::AskFirst => {
+            for (name, server) in servers {
+                let mut asking = json!({"default_tools_approval_mode": "prompt"});
+                for (tool, _) in server["tools"].as_object().into_iter().flatten() {
+                    asking["tools"][tool] = json!({"approval_mode": "prompt"});
+                }
+                config["mcp_servers"][name] = asking;
+            }
+            // "untrusted" makes anything but safe reading ask the user.
+            json!({
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
+                "config": config,
+            })
+        }
+        Approvals::FullAccess => {
+            json!({"approvalPolicy": "untrusted", "sandbox": "read-only"})
+        }
+    }
+}
+
+/// The Antigravity mode to switch to, if the session isn't in the right one.
+fn acp_mode(mode: Approvals, modes: &Value) -> Result<Option<String>> {
+    if matches!(mode, Approvals::Plan | Approvals::AlwaysDeny) {
+        return Ok(Some("plan".to_owned()));
+    }
+    let Some(offered) = modes["availableModes"].as_array() else {
+        return Ok(None);
+    };
+    let ids: Vec<String> = offered.iter().map(|m| text(&m["id"])).collect();
+    let loose = ["plan", "auto", "yolo", "bypass", "accept", "full"];
+    let asking = ["default", "ask", "normal"]
+        .into_iter()
+        .find_map(|name| ids.iter().find(|id| id.eq_ignore_ascii_case(name)))
+        .or_else(|| {
+            ids.iter().find(|id| {
+                let id = id.to_lowercase();
+                !loose.iter().any(|word| id.contains(word))
+            })
+        })
+        .context("Antigravity offers no mode that asks before it acts.")?;
+    Ok((modes["currentModeId"] != asking.as_str()).then(|| asking.clone()))
 }
 
 /// What is gathered while one message is answered.
@@ -267,8 +356,14 @@ async fn drive(
         () = cancel.cancelled() => return Ok(()),
         opened = open(kind, &mut peer, &request, events) => opened?,
     };
-    // Approval answers come back here, as replies ready to write.
-    let (answer, mut answers) = mpsc::unbounded_channel::<Value>();
+    let gate = Gate::new(&request);
+    // Permission questions being decided. Dropped, and so stopped, with the run.
+    let mut asks = JoinSet::<Reply>::new();
+    // What is known of the tool calls under way, by ID.
+    let mut items = HashMap::<String, Item>::new();
+    let mut calls = HashMap::<String, Value>::new();
+    // What the user said when refusing a call in this turn.
+    let mut refused: Vec<String> = Vec::new();
     let mut turn: Option<Turn> = None;
     let mut first = Some(request.prompt.clone()).filter(|p| !p.is_empty());
     loop {
@@ -277,22 +372,10 @@ async fn drive(
                 session_id: session.clone(),
                 model: model.clone(),
             });
-            // Codex has no plan mode to switch on, so it is also told.
-            let prompt = if kind == AgentKind::Codex && request.approvals == Approvals::Plan {
-                format!("{PLAN_ONLY}\n\n{prompt}")
-            } else {
-                prompt
-            };
-            let input = json!([{"type": "text", "text": prompt}]);
-            let id = if kind == AgentKind::Codex {
-                let params = json!({"threadId": session, "input": input});
-                peer.request("turn/start", params).await?
-            } else {
-                let params = json!({"sessionId": session, "prompt": input});
-                peer.request("session/prompt", params).await?
-            };
+            let prompt = instructed(request.mode(), prompt);
+            refused.clear();
             turn = Some(Turn {
-                id: Some(id),
+                id: Some(send_turn(kind, &mut peer, &session, &prompt).await?),
                 ..Turn::default()
             });
         }
@@ -309,71 +392,413 @@ async fn drive(
                 first = Some(prompt);
             }
             () = tokio::time::sleep(IDLE), if turn.is_none() => return Ok(()),
-            Some(reply) = answers.recv() => peer.write(reply).await?,
+            Some(decided) = asks.join_next() => {
+                let (reply, feedback) = decided?;
+                peer.write(reply).await?;
+                refused.extend(feedback.filter(|_| turn.is_some()));
+            }
             message = peer.read() => {
                 let message = message?;
                 let method = message["method"].as_str().unwrap_or_default();
+                let mut ended = None;
                 if method.is_empty() {
                     let Some(current) = turn.as_mut().filter(|t| message["id"] == t.id.unwrap_or(0)) else {
                         continue;
                     };
                     if let Some(error) = message.get("error") {
-                        let _ = events.send(finished(false, &text(&error["message"]), None));
-                        turn = None;
+                        ended = Some((false, text(&error["message"])));
                     } else if kind == AgentKind::Antigravity {
                         current.flush(events);
-                        let usage = acp_usage(&message["result"]);
+                        if let Some(usage) = acp_usage(&message["result"]) {
+                            current.usage = Some(current.usage.map_or(usage, |u| u.plus(usage)));
+                        }
                         let reason = text(&message["result"]["stopReason"]);
                         let ok = reason != "refusal" && reason != "cancelled";
-                        let _ = events.send(finished(ok, if ok { "" } else { &reason }, usage));
-                        turn = None;
+                        ended = Some((ok, if ok { String::new() } else { reason }));
                     }
-                    continue;
-                }
-                if let Some(id) = message.get("id") {
-                    ask(id, method, &message["params"], request.approvals, events, &answer);
-                    continue;
-                }
-                let Some(current) = turn.as_mut() else { continue };
-                if kind == AgentKind::Codex {
-                    if codex_event(method, &message["params"], current, events) {
-                        turn = None;
+                } else if let Some(id) = message.get("id") {
+                    let params = &message["params"];
+                    let call = if method == ELICIT {
+                        mcp_permission(id, params, &items)
+                    } else {
+                        permission(method, params, &request.cwd, &items, &calls)
+                    };
+                    match call {
+                        Some(call) => {
+                            let answerer = Answerer::new(id, method, params);
+                            ask(&mut asks, gate.clone(), call, events.clone(), answerer);
+                        }
+                        None => peer.write(refusal(&message).unwrap_or_default()).await?,
+                    }
+                } else if kind == AgentKind::Codex {
+                    let item = &message["params"]["item"];
+                    let id = text(&item["id"]);
+                    if method == "item/started" {
+                        if let Some(known) = codex_item(item, &request.cwd) {
+                            items.insert(id, known);
+                        }
+                    } else if method == "item/completed" {
+                        items.remove(&id);
+                        gate.done(&id).await;
+                    }
+                    let elsewhere = method == "turn/completed"
+                        && message["params"]["threadId"] != session.as_str();
+                    if let Some(current) = turn.as_mut().filter(|_| !elsewhere) {
+                        ended = codex_event(method, &message["params"], current, events);
                     }
                 } else if method == "session/update" {
-                    acp_event(&message["params"]["update"], current, events);
+                    let update = &message["params"]["update"];
+                    if let Some(id) = track(&mut calls, update) {
+                        gate.done(&id).await;
+                    }
+                    if let Some(current) = turn.as_mut() {
+                        acp_event(update, current, events);
+                    }
+                }
+                let Some((ok, error)) = ended else { continue };
+                let usage = turn.take().and_then(|t| t.usage);
+                gate.finish_turn().await;
+                if ok && !refused.is_empty() {
+                    // A refusal carries no text here, so it is said as a message.
+                    let prompt = format!("The user refused a call. {}", refused.join(" "));
+                    refused.clear();
+                    turn = Some(Turn {
+                        id: Some(send_turn(kind, &mut peer, &session, &prompt).await?),
+                        usage,
+                        ..Turn::default()
+                    });
+                } else {
+                    let _ = events.send(finished(ok, &error, usage));
                 }
             }
         }
     }
 }
 
-/// Passes a permission request to the window and answers with what it says.
-fn ask(
-    id: &Value,
+/// The prompt with what the mode allows said before it.
+fn instructed(mode: Approvals, prompt: String) -> String {
+    match gate::instructions(mode) {
+        "" => prompt,
+        rules => format!("{rules}\n\n{prompt}"),
+    }
+}
+
+/// Sends one message. Returns the request's ID.
+async fn send_turn(kind: AgentKind, peer: &mut Peer, session: &str, prompt: &str) -> Result<u64> {
+    let input = json!([{"type": "text", "text": prompt}]);
+    if kind == AgentKind::Codex {
+        let params = json!({"threadId": session, "input": input});
+        peer.request("turn/start", params).await
+    } else {
+        let params = json!({"sessionId": session, "prompt": input});
+        peer.request("session/prompt", params).await
+    }
+}
+
+/// What a Codex tool item does, kept for when it asks to run.
+struct Item {
+    effect: Effect,
+    subject: String,
+    detail: String,
+    /// A command's working folder; empty for anything else.
+    folder: String,
+}
+
+fn capped(text: &str) -> String {
+    text.chars().take(DETAIL).collect()
+}
+
+/// The first of these that isn't blank.
+fn named(choices: &[&str]) -> String {
+    let found = choices.iter().find(|choice| !choice.trim().is_empty());
+    found.copied().unwrap_or_default().to_owned()
+}
+
+fn codex_item(item: &Value, cwd: &Path) -> Option<Item> {
+    match item["type"].as_str()? {
+        "commandExecution" => {
+            let command = text(&item["command"]);
+            Some(Item {
+                effect: Effect::Command,
+                detail: capped(&command),
+                subject: command,
+                folder: text(&item["cwd"]),
+            })
+        }
+        "fileChange" => {
+            let (mut paths, mut names, mut detail) = (Vec::new(), Vec::new(), Vec::new());
+            for change in item["changes"].as_array().into_iter().flatten() {
+                let path = text(&change["path"]);
+                let mut name = path.clone();
+                paths.push(cwd.join(&path));
+                // A rename writes to where the file goes, too.
+                if let Some(to) = change["kind"]["move_path"].as_str() {
+                    paths.push(cwd.join(to));
+                    name = format!("{path} -> {to}");
+                }
+                detail.push(format!("{name}\n{}", text(&change["diff"])));
+                names.push(name);
+            }
+            Some(Item {
+                effect: if paths.is_empty() {
+                    Effect::Command
+                } else {
+                    Effect::Files(paths)
+                },
+                subject: names.join(", "),
+                folder: String::new(),
+                detail: capped(&detail.join("\n")),
+            })
+        }
+        "mcpToolCall" => {
+            let subject = mcp_name(&text(&item["server"]), &text(&item["tool"]));
+            Some(Item {
+                effect: Effect::Outside,
+                detail: capped(&item["arguments"].to_string()),
+                subject,
+                folder: String::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn mcp_name(server: &str, tool: &str) -> String {
+    format!("{server}: {tool}")
+}
+
+/// Codex asks about an MCP tool with an elicitation, which names no item.
+fn mcp_permission(id: &Value, params: &Value, items: &HashMap<String, Item>) -> Option<Call> {
+    let meta = &params["_meta"];
+    if meta["codex_approval_kind"] != "mcp_tool_call" {
+        return None;
+    }
+    let tool = named(&[&text(&meta["tool_name"]), &text(&params["message"])]);
+    let subject = mcp_name(&text(&params["serverName"]), &tool);
+    let item = items.iter().find(|(_, item)| item.subject == subject);
+    let detail = if meta["tool_params"].is_null() {
+        subject.clone()
+    } else {
+        meta["tool_params"].to_string()
+    };
+    Some(Call {
+        id: item.map_or_else(|| format!("mcp-{id}"), |(id, _)| id.clone()),
+        verb: "Use".to_owned(),
+        detail: capped(&detail),
+        subject,
+        effect: Effect::Outside,
+    })
+}
+
+/// Keeps what an Antigravity tool call has said about itself. Returns its ID
+/// once it has finished.
+fn track(calls: &mut HashMap<String, Value>, update: &Value) -> Option<String> {
+    let kind = update["sessionUpdate"].as_str()?;
+    if kind != "tool_call" && kind != "tool_call_update" {
+        return None;
+    }
+    let id = text(&update["toolCallId"]);
+    if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+        calls.remove(&id);
+        return Some(id);
+    }
+    merge(calls.entry(id).or_insert_with(|| json!({})), update);
+    None
+}
+
+fn merge(into: &mut Value, from: &Value) {
+    for (key, value) in from.as_object().into_iter().flatten() {
+        if !value.is_null() {
+            into[key.as_str()] = value.clone();
+        }
+    }
+}
+
+/// Whether there is at least one place named, all inside the working folder.
+fn all_local(names: &[&str], cwd: &Path) -> bool {
+    !names.is_empty()
+        && names.iter().all(|name| {
+            let path = cwd.join(name);
+            !name.contains("://")
+                && !path.components().any(|part| part == Component::ParentDir)
+                && path.starts_with(cwd)
+        })
+}
+
+fn has_url(tool: &Value) -> bool {
+    ["title", "rawInput", "locations"]
+        .iter()
+        .any(|key| tool[*key].to_string().contains("://"))
+}
+
+/// An Antigravity tool call as the gate sees it.
+fn acp_call(tool: &Value, cwd: &Path) -> Call {
+    let list = |key: &str| tool[key].as_array().into_iter().flatten();
+    let diffs = || list("content").filter(|c| c["type"] == "diff");
+    let mut names: Vec<&str> = Vec::new();
+    for entry in list("locations").chain(diffs()) {
+        if let Some(path) = entry["path"].as_str()
+            && !names.contains(&path)
+        {
+            names.push(path);
+        }
+    }
+    let kind = tool["kind"].as_str().unwrap_or_default();
+    let (verb, effect) = match kind {
+        // A search can be a web search, so it must name somewhere local.
+        "search" | "think" if all_local(&names, cwd) => ("Use", Effect::Read),
+        "read" if all_local(&names, cwd) || !has_url(tool) => ("Use", Effect::Read),
+        "read" | "search" | "think" => ("Use", Effect::Outside),
+        "edit" | "delete" | "move" if !names.is_empty() => {
+            let paths = names.iter().map(|name| cwd.join(name)).collect();
+            ("Edit", Effect::Files(paths))
+        }
+        "fetch" => ("Use", Effect::Outside),
+        "execute" => ("Run", Effect::Command),
+        _ => ("Use", Effect::Command),
+    };
+    let changes: Vec<String> = diffs()
+        .map(|c| {
+            let lines = |key: &str, sign: char| {
+                let text = c[key].as_str().unwrap_or_default();
+                text.lines()
+                    .map(|line| format!("{sign}{line}\n"))
+                    .collect::<String>()
+            };
+            let (old, new) = (lines("oldText", '-'), lines("newText", '+'));
+            format!("{}\n{old}{new}", text(&c["path"]))
+        })
+        .collect();
+    let detail = if !changes.is_empty() {
+        changes.join("\n")
+    } else if tool["rawInput"].is_null() {
+        String::new()
+    } else {
+        serde_json::to_string_pretty(&tool["rawInput"]).unwrap_or_default()
+    };
+    // Only the ID is sure to be there.
+    let id = text(&tool["toolCallId"]);
+    let subject = match &effect {
+        Effect::Files(_) => names.join(", "),
+        _ => named(&[&text(&tool["title"]), kind, &id]),
+    };
+    let detail = capped(&named(&[&detail, &subject]));
+    Call {
+        id,
+        verb: verb.to_owned(),
+        subject,
+        detail,
+        effect,
+    }
+}
+
+/// Everything besides the command or diff that changes what a yes allows.
+/// It goes first so that a long command can't cut it off.
+fn context(params: &Value, folder: &str) -> String {
+    let network = &params["networkApprovalContext"];
+    let network = match network["host"].as_str() {
+        Some(host) => format!("{host} ({})", text(&network["protocol"])),
+        None => String::new(),
+    };
+    let more = &params["additionalPermissions"];
+    let more = if more.is_null() {
+        String::new()
+    } else {
+        more.to_string()
+    };
+    [
+        ("Working folder", named(&[&text(&params["cwd"]), folder])),
+        ("Network access to", network),
+        ("Extra permissions", more),
+        ("Environment", text(&params["environmentId"])),
+        (
+            "Kind",
+            Some(text(&params["kind"]))
+                .filter(|k| k != "command")
+                .unwrap_or_default(),
+        ),
+        ("Write access to", text(&params["grantRoot"])),
+        ("Reason", text(&params["reason"])),
+    ]
+    .iter()
+    .filter(|(_, value)| !value.trim().is_empty())
+    .map(|(label, value)| format!("{label}: {value}\n"))
+    .collect()
+}
+
+/// The call a permission request is about; `None` for any other request.
+fn permission(
     method: &str,
     params: &Value,
-    approvals: Approvals,
-    events: &mpsc::UnboundedSender<AgentEvent>,
-    answer: &mpsc::UnboundedSender<Value>,
-) {
-    let id = id.clone();
-    let command = params["command"].as_str().unwrap_or_default();
-    let (verb, subject) = match method {
-        "item/commandExecution/requestApproval" => ("Run", command.to_owned()),
-        "item/fileChange/requestApproval" => ("Edit", "the files shown above".to_owned()),
-        "session/request_permission" => ("Use", text(&params["toolCall"]["title"])),
-        _ => {
-            let error = json!({"code": -32601, "message": "Not supported"});
-            let _ = answer.send(json!({"jsonrpc": "2.0", "id": id, "error": error}));
-            return;
+    cwd: &Path,
+    items: &HashMap<String, Item>,
+    calls: &HashMap<String, Value>,
+) -> Option<Call> {
+    let (verb, what) = match method {
+        "item/commandExecution/requestApproval" => ("Run", "command"),
+        "item/fileChange/requestApproval" => ("Edit", "file change"),
+        "session/request_permission" => {
+            let asked = &params["toolCall"];
+            // The request may leave out what the call already announced.
+            let mut tool = calls
+                .get(&text(&asked["toolCallId"]))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            merge(&mut tool, asked);
+            return Some(acp_call(&tool, cwd));
         }
+        _ => return None,
     };
-    let options = params["options"].clone();
-    let acp = method == "session/request_permission";
-    let reply = move |allowed: bool| {
-        let result = if acp {
+    let id = text(&params["itemId"]);
+    let item = items.get(&id);
+    let command = params["command"].as_str().unwrap_or_default();
+    let known = item.map_or("", |item| item.subject.as_str());
+    // What is asked about can be one part of the item's command.
+    let subject = named(&[command, known, &format!("{what} {id}")]);
+    let known = item.map_or("", |item| item.detail.as_str());
+    let body = named(&[command, known, &subject]);
+    let folder = item.map_or("", |item| item.folder.as_str());
+    let detail = context(params, folder) + &body;
+    Some(Call {
+        id,
+        verb: verb.to_owned(),
+        subject,
+        detail: capped(&detail),
+        effect: item.map_or(Effect::Command, |item| item.effect.clone()),
+    })
+}
+
+const ELICIT: &str = "mcpServer/elicitation/request";
+
+/// How to answer one permission request.
+struct Answerer {
+    id: Value,
+    acp: bool,
+    mcp: bool,
+    options: Value,
+}
+
+impl Answerer {
+    fn new(id: &Value, method: &str, params: &Value) -> Self {
+        Self {
+            id: id.clone(),
+            acp: method == "session/request_permission",
+            mcp: method == ELICIT,
+            options: params["options"].clone(),
+        }
+    }
+
+    fn reply(&self, allowed: bool) -> Value {
+        let result = if self.mcp {
+            if allowed {
+                json!({"action": "accept", "content": {}})
+            } else {
+                json!({"action": "decline"})
+            }
+        } else if self.acp {
             let wanted = if allowed { "allow_once" } else { "reject_once" };
-            let option = options
+            let option = self
+                .options
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -387,32 +812,39 @@ fn ask(
         } else {
             json!({"decision": if allowed { "accept" } else { "decline" }})
         };
-        json!({"jsonrpc": "2.0", "id": id, "result": result})
-    };
-    if let Some(allowed) = approvals.answer() {
-        let _ = answer.send(reply(allowed));
-        return;
+        json!({"jsonrpc": "2.0", "id": self.id, "result": result})
     }
-    let (send, wait) = oneshot::channel();
-    let _ = events.send(AgentEvent::Approval(ApprovalRequest {
-        verb: verb.to_owned(),
-        subject,
-        reply: send,
-    }));
-    let answer = answer.clone();
-    tokio::spawn(async move {
-        let allowed = wait.await.unwrap_or(false);
-        let _ = answer.send(reply(allowed));
+}
+
+/// The reply to write, and what the user said if they refused with a reason.
+type Reply = (Value, Option<String>);
+
+/// Asks the gate and turns its verdict into the CLI's answer.
+fn ask(
+    asks: &mut JoinSet<Reply>,
+    gate: Arc<Gate>,
+    call: Call,
+    events: mpsc::UnboundedSender<AgentEvent>,
+    answerer: Answerer,
+) {
+    asks.spawn(async move {
+        let verdict = gate.decide(call, &events, true).await;
+        let reply = answerer.reply(verdict == Verdict::Allow);
+        let feedback = match verdict {
+            Verdict::Deny(reason) if reason.contains(FEEDBACK) => Some(reason),
+            _ => None,
+        };
+        (reply, feedback)
     });
 }
 
-/// Returns whether the turn is over.
+/// Returns how the turn ended, once it has.
 fn codex_event(
     method: &str,
     params: &Value,
     turn: &mut Turn,
     events: &mpsc::UnboundedSender<AgentEvent>,
-) -> bool {
+) -> Option<(bool, String)> {
     let item = &params["item"];
     let id = text(&item["id"]);
     let step = match item["type"].as_str().unwrap_or_default() {
@@ -470,12 +902,11 @@ fn codex_event(
             if error.is_empty() && status != "completed" {
                 error = status.clone();
             }
-            let _ = events.send(finished(status == "completed", &error, turn.usage));
-            return true;
+            return Some((status == "completed", error));
         }
         _ => {}
     }
-    false
+    None
 }
 
 fn acp_event(update: &Value, turn: &mut Turn, events: &mpsc::UnboundedSender<AgentEvent>) {
@@ -537,4 +968,160 @@ fn acp_usage(result: &Value) -> Option<Totals> {
         output: number("outputTokens"),
         cost: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACP: &str = "session/request_permission";
+
+    #[test]
+    fn codex_items_say_what_they_touch() {
+        let cwd = Path::new("/work");
+        let command = json!({"type": "commandExecution", "command": "ls"});
+        assert_eq!(codex_item(&command, cwd).unwrap().effect, Effect::Command);
+        let change = json!({"type": "fileChange", "changes": [
+            {"path": "a.txt", "diff": "+one"},
+            {"path": "/else/b", "kind": {"type": "update", "move_path": "c"}, "diff": ""},
+        ]});
+        let item = codex_item(&change, cwd).unwrap();
+        let paths = ["/work/a.txt", "/else/b", "/work/c"].map(PathBuf::from);
+        assert_eq!(item.effect, Effect::Files(paths.to_vec()));
+        assert_eq!(item.subject, "a.txt, /else/b -> c");
+        assert!(item.detail.contains("+one"));
+        assert!(codex_item(&json!({"type": "agentMessage"}), cwd).is_none());
+    }
+
+    #[test]
+    fn antigravity_kinds_map_to_effects() {
+        let cwd = Path::new("/work");
+        let effect = |tool| acp_call(&tool, cwd).effect;
+        assert_eq!(effect(json!({"kind": "read"})), Effect::Read);
+        assert_eq!(effect(json!({"kind": "fetch"})), Effect::Outside);
+        assert_eq!(effect(json!({"kind": "execute"})), Effect::Command);
+        assert_eq!(effect(json!({"kind": "edit"})), Effect::Command);
+        assert_eq!(effect(json!({})), Effect::Command);
+        let edit = json!({"kind": "edit", "locations": [{"path": "a"}],
+            "content": [{"type": "diff", "path": "a", "oldText": "x", "newText": "y"}]});
+        let call = acp_call(&edit, cwd);
+        assert_eq!(call.effect, Effect::Files(vec![PathBuf::from("/work/a")]));
+        assert_eq!(
+            (call.subject.as_str(), call.detail.as_str()),
+            ("a", "a\n-x\n+y\n")
+        );
+    }
+
+    #[test]
+    fn only_a_local_search_is_reading() {
+        let effect = |tool| acp_call(&tool, Path::new("/work")).effect;
+        let at = |kind: &str, path: &str| json!({"kind": kind, "locations": [{"path": path}]});
+        for kind in ["search", "think"] {
+            assert_eq!(effect(json!({"kind": kind})), Effect::Outside);
+            assert_eq!(effect(at(kind, "src")), Effect::Read);
+            for path in ["/etc", "../x", "https://a.b"] {
+                assert_eq!(effect(at(kind, path)), Effect::Outside);
+            }
+        }
+        assert_eq!(effect(at("read", "/etc/hosts")), Effect::Read);
+        let web = json!({"kind": "read", "rawInput": {"url": "https://a.b"}});
+        assert_eq!(effect(web), Effect::Outside);
+    }
+
+    #[test]
+    fn plan_locks_codex_down_and_limited_asks() {
+        let servers = json!({"a.b": {"tools": {"poke": {"approval_mode": "approve"}}}});
+        for mode in [Approvals::Plan, Approvals::AlwaysDeny] {
+            let params = thread_params(mode, &servers);
+            assert_eq!(params["config"]["default_permissions"], LOCKED);
+            assert_eq!(params["config"]["mcp_servers"]["a.b"]["enabled"], false);
+            assert!(params.get("sandbox").is_none());
+        }
+        let params = thread_params(Approvals::AskFirst, &servers);
+        let server = &params["config"]["mcp_servers"]["a.b"];
+        assert_eq!(server["default_tools_approval_mode"], "prompt");
+        assert_eq!(server["tools"]["poke"]["approval_mode"], "prompt");
+        assert_eq!(params["approvalsReviewer"], "user");
+    }
+
+    #[test]
+    fn antigravity_is_put_in_the_intended_mode() {
+        let modes = |current| {
+            let list = json!([{"id": "yolo"}, {"id": "plan"}, {"id": "default"}]);
+            json!({"currentModeId": current, "availableModes": list})
+        };
+        let pick = |mode, modes: &Value| acp_mode(mode, modes).unwrap();
+        for current in ["plan", "yolo"] {
+            let picked = pick(Approvals::AskFirst, &modes(current));
+            assert_eq!(picked.as_deref(), Some("default"));
+        }
+        assert_eq!(pick(Approvals::FullAccess, &modes("default")), None);
+        assert_eq!(pick(Approvals::AskFirst, &Value::Null), None);
+        assert_eq!(pick(Approvals::Plan, &Value::Null).as_deref(), Some("plan"));
+        let only = json!({"availableModes": [{"id": "autoEdit"}]});
+        assert!(acp_mode(Approvals::AskFirst, &only).is_err());
+    }
+
+    #[test]
+    fn requests_during_setup_get_an_error() {
+        let asked = json!({"id": 3, "method": "x"});
+        assert_eq!(refusal(&asked).unwrap()["id"], 3);
+        assert!(refusal(&json!({"id": 3, "result": {}})).is_none());
+        assert!(refusal(&json!({"method": "x"})).is_none());
+    }
+
+    #[test]
+    fn a_command_approval_shows_where_and_what_it_opens() {
+        let item = json!({"type": "commandExecution", "command": "a && b", "cwd": "/item"});
+        let item = codex_item(&item, Path::new("/work")).unwrap();
+        let items = HashMap::from([("1".to_owned(), item)]);
+        let method = "item/commandExecution/requestApproval";
+        let ask = |params| {
+            let calls = HashMap::new();
+            permission(method, &params, Path::new("/work"), &items, &calls).unwrap()
+        };
+        let call = ask(json!({"itemId": "1", "command": "b", "cwd": "/else",
+            "networkApprovalContext": {"host": "a.example", "protocol": "https"},
+            "additionalPermissions": {"network": {"enabled": true}}}));
+        assert_eq!(call.subject, "b");
+        for line in [
+            "Working folder: /else\n",
+            "Network access to: a.example (https)\n",
+            "Extra permissions: {",
+        ] {
+            assert!(call.detail.contains(line), "{}", call.detail);
+        }
+        let call = ask(json!({"itemId": "1"}));
+        assert_eq!(call.detail, "Working folder: /item\na && b");
+    }
+
+    #[test]
+    fn a_bare_request_is_still_named() {
+        let (items, calls) = (HashMap::new(), HashMap::new());
+        let ask = |method, params| {
+            permission(method, &params, Path::new("/work"), &items, &calls).unwrap()
+        };
+        let params = json!({"itemId": "7", "reason": "network", "grantRoot": "/x"});
+        let call = ask("item/fileChange/requestApproval", params);
+        assert_eq!(call.subject, "file change 7");
+        assert!(call.detail.contains("network") && call.detail.contains("/x"));
+        let call = ask(ACP, json!({"toolCall": {"toolCallId": "9"}}));
+        assert_eq!((call.subject.as_str(), call.detail.as_str()), ("9", "9"));
+    }
+
+    #[test]
+    fn a_permission_request_uses_what_was_announced() {
+        let mut calls = HashMap::new();
+        let announced = json!({"sessionUpdate": "tool_call", "toolCallId": "1",
+            "kind": "delete", "locations": [{"path": "a"}]});
+        assert_eq!(track(&mut calls, &announced), None);
+        let params = json!({"toolCall": {"toolCallId": "1"}});
+        let cwd = Path::new("/work");
+        let call = permission(ACP, &params, cwd, &HashMap::new(), &calls).unwrap();
+        assert_eq!(call.effect, Effect::Files(vec![PathBuf::from("/work/a")]));
+        let done = json!({"sessionUpdate": "tool_call_update", "toolCallId": "1",
+            "status": "completed"});
+        assert_eq!(track(&mut calls, &done), Some("1".to_owned()));
+        assert!(calls.is_empty());
+    }
 }

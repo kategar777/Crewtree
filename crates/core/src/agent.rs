@@ -7,6 +7,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use crate::gate::SharedGuard;
+use crate::guard::Stale;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
@@ -57,8 +60,8 @@ pub enum Approvals {
 }
 
 impl Approvals {
-    /// The modes the user can pick, in the order the button goes through them.
-    pub const ALL: [Self; 3] = [Self::AskFirst, Self::Plan, Self::FullAccess];
+    /// The modes the user can pick, in the order the selector shows them.
+    pub const ALL: [Self; 3] = [Self::Plan, Self::AskFirst, Self::FullAccess];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -83,7 +86,7 @@ impl Approvals {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RunRequest {
     pub cwd: PathBuf,
     pub prompt: String,
@@ -92,6 +95,22 @@ pub struct RunRequest {
     pub approvals: Approvals,
     /// `None` for the CLI's own default.
     pub model: Option<String>,
+    /// Set only once the user has confirmed Full access. Without it,
+    /// `Approvals::FullAccess` asks like Limited access.
+    pub full_access_confirmed: bool,
+    /// Where writes are checked against the files the agent read. Empty
+    /// means no check.
+    pub guard: SharedGuard,
+}
+
+impl RunRequest {
+    /// The mode that is enforced.
+    pub fn mode(&self) -> Approvals {
+        match self.approvals {
+            Approvals::FullAccess if !self.full_access_confirmed => Approvals::AskFirst,
+            mode => mode,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,13 +170,38 @@ pub struct Finished {
     pub usage: Option<Totals>,
 }
 
+/// What the user said to one approval request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Allow,
+    /// With what the user wants done instead; may be empty.
+    Deny(String),
+}
+
+/// How one tool call got, or didn't get, to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    PendingApproval,
+    Approved,
+    Denied,
+    /// Full access ran it without asking.
+    Auto,
+    /// Plan mode or a stale working tree stopped it.
+    Blocked,
+}
+
 #[derive(Debug)]
 pub struct ApprovalRequest {
+    /// The CLI's ID for this call. The answer applies to it alone.
+    pub id: String,
     /// "Run", "Edit" or "Use".
     pub verb: String,
     /// The command, file or tool name.
     pub subject: String,
-    pub reply: oneshot::Sender<bool>,
+    /// The exact parameters, or the change to be made.
+    pub detail: String,
+    pub reply: oneshot::Sender<Answer>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,6 +262,13 @@ pub enum AgentEvent {
         summary: String,
     },
     Approval(ApprovalRequest),
+    /// Recorded beside the step with the same ID.
+    Gated {
+        id: String,
+        access: Access,
+    },
+    /// A write was stopped because the files changed.
+    Stale(Stale),
     Finished(Finished),
 }
 

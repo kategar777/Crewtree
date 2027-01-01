@@ -1,21 +1,27 @@
 //! Claude Code, run headless with `claude -p`.
 
-use std::io::Write as _;
+use std::collections::HashSet;
+use std::fmt::{Display, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::agent::{
-    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model, Run,
-    RunRequest, SlashCommand, StepKind, Totals,
+    Adapter, AgentEvent, AgentKind, Approvals, Cancel, Finished, Model, Run, RunRequest,
+    SlashCommand, StepKind, Totals,
 };
-use crate::approval::{Broker, Question, SERVER, TOOL};
+use crate::approval::{Broker, HELPER_FLAG, Kind, Question, SERVER, TOOL};
+use crate::gate::{self, Call, Effect, Gate, Verdict};
 use crate::process;
 
 pub struct Claude {
@@ -94,28 +100,47 @@ async fn drive(
     }
 
     let (ask, mut questions) = mpsc::unbounded_channel::<Question>();
-    let mode = match request.approvals {
-        Approvals::Plan => "plan",
-        Approvals::AskFirst | Approvals::FullAccess | Approvals::AlwaysDeny => "manual",
-    };
-    command.args(["--permission-mode", mode]);
-    // Both live until the run ends. The file holds the token, so it is private
-    // to this user and never passed on a command line.
-    let mut _broker = None;
-    let mut _config = None;
-    if request.approvals.answer() == Some(false) {
-        command.args(["--permission-prompts", "none"]);
+    let gate = Gate::new(&request);
+    let mode = request.mode();
+    let read_only = matches!(mode, Approvals::Plan | Approvals::AlwaysDeny);
+    command.args(["--permission-mode", "manual"]);
+    let mut prompt = gate::instructions(mode).to_owned();
+    // A repository's settings can run commands (`apiKeyHelper`), send the
+    // user's token elsewhere (`env`) and start MCP servers, all before anything
+    // is asked. Only Full access takes them; CLAUDE.md is then added by hand.
+    if mode != Approvals::FullAccess {
+        command.args(["--setting-sources", "user"]);
+        prompt.push_str(&memory(&request.cwd));
+    }
+    // A file, because a command line can't hold much.
+    let prompt = private_file(&prompt)?;
+    command
+        .arg("--append-system-prompt-file")
+        .arg(prompt.path());
+    // All live until the run ends. The configuration holds the token, so the
+    // files are private to this user and it is never on a command line.
+    let mut _hooked = None;
+    if read_only {
+        // Hooks, `!` lines and slash commands run outside the tool list, so
+        // they are all switched off.
+        let off = json!({ "disableAllHooks": true, "disableSkillShellExecution": true });
+        command
+            .arg("--settings")
+            .arg(off.to_string())
+            .arg("--disable-slash-commands")
+            .args(["--permission-prompts", "none"])
+            .args(["--tools", "Read,Glob,Grep"])
+            .arg("--strict-mcp-config");
     } else {
         let broker = Broker::start(ask).await?;
-        let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
-        write!(file, "{}", broker.mcp_config(&helper))?;
-        file.flush()?;
-        command.arg("--mcp-config").arg(file.path());
+        let config = private_file(&broker.mcp_config(&helper))?;
+        let settings = private_file(&settings(&helper, config.path()))?;
+        command.arg("--settings").arg(settings.path());
+        command.arg("--mcp-config").arg(config.path());
         command
             .arg("--permission-prompt-tool")
             .arg(format!("mcp__{SERVER}__{TOOL}"));
-        _broker = Some(broker);
-        _config = Some(file);
+        _hooked = Some((broker, config, settings));
     }
 
     let mut child =
@@ -142,6 +167,8 @@ async fn drive(
     });
 
     let mut lines = BufReader::new(stdout).lines();
+    // Questions waiting on the gate. They end with this function.
+    let mut asking = JoinSet::new();
     let mut background = 0;
     // Whether this turn has shown any reply text.
     let mut spoke = false;
@@ -158,15 +185,8 @@ async fn drive(
             }
             () = tokio::time::sleep(IDLE), if !busy && background == 0 => break None,
             Some(question) = questions.recv() => {
-                let ask = approval(question, &request.cwd);
-                match request.approvals.answer() {
-                    Some(allowed) => {
-                        let _ = ask.reply.send(allowed);
-                    }
-                    None => {
-                        let _ = events.send(AgentEvent::Approval(ask));
-                    }
-                }
+                while asking.try_join_next().is_some() {}
+                asking.spawn(respond(gate.clone(), question, request.cwd.clone(), events.clone()));
             }
             line = lines.next_line() => {
                 let Some(line) = line? else {
@@ -191,6 +211,11 @@ async fn drive(
                 if value["type"] == "system" && value["subtype"] == "background_tasks_changed" {
                     background = value["tasks"].as_array().map_or(0, Vec::len);
                 }
+                // A subagent's results too, which `parse` leaves out: a call the
+                // CLI itself refused gets no hook afterwards.
+                for id in results(&value) {
+                    gate.done(id).await;
+                }
                 for mut event in parse(&value, &request.cwd) {
                     match &mut event {
                         // Claude can start a turn itself when a background task ends.
@@ -210,6 +235,9 @@ async fn drive(
                             }
                         }
                         _ => {}
+                    }
+                    if let AgentEvent::Finished(_) = event {
+                        gate.finish_turn().await;
                     }
                     let _ = events.send(event);
                 }
@@ -232,6 +260,17 @@ fn failed(error: &str) -> Finished {
         error: error.to_owned(),
         usage: None,
     }
+}
+
+/// The calls that this line of `stream-json` output has results for.
+fn results(line: &Value) -> impl Iterator<Item = &str> {
+    let blocks = (line["type"] == "user").then(|| line["message"]["content"].as_array());
+    blocks
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .filter_map(|block| block["tool_use_id"].as_str())
 }
 
 /// Turns one line of `stream-json` output into events.
@@ -403,8 +442,126 @@ fn relative(path: &str, cwd: &Path) -> String {
         .map_or_else(|_| path.to_owned(), |rest| rest.display().to_string())
 }
 
-fn approval(question: Question, cwd: &Path) -> ApprovalRequest {
-    let (kind, label) = step(&question.tool, &question.input, cwd);
+const MAX_MEMORY: u64 = 100_000;
+
+/// The project's CLAUDE.md files and what they `@` import, read here because the
+/// CLI skips them along with the project's settings. Only text is taken, and
+/// only from files inside the project.
+fn memory(cwd: &Path) -> String {
+    let Ok(cwd) = cwd.canonicalize() else {
+        return String::new();
+    };
+    let root = cwd
+        .ancestors()
+        .find(|folder| folder.join(".git").exists())
+        .unwrap_or(&cwd);
+    let mut wanted: Vec<PathBuf> = cwd
+        .ancestors()
+        .take_while(|folder| folder.starts_with(root))
+        .flat_map(|folder| {
+            ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].map(|name| folder.join(name))
+        })
+        .collect();
+    // The outermost folder's come first, as in the CLI.
+    wanted.reverse();
+    let (mut text, mut read, mut next) = (String::new(), HashSet::new(), 0);
+    let mut left = MAX_MEMORY;
+    while let Some(path) = wanted.get(next) {
+        next += 1;
+        // Resolving links first keeps them from leading out of the project.
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        if !path.starts_with(root) || !path.is_file() || !read.insert(path.clone()) {
+            continue;
+        }
+        let mut content = String::new();
+        let file = std::fs::File::open(&path);
+        if file
+            .and_then(|file| file.take(left).read_to_string(&mut content))
+            .is_err()
+        {
+            continue;
+        }
+        left -= content.len() as u64;
+        let folder = path.parent().unwrap_or(root);
+        let imports = content
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix('@'));
+        wanted.extend(imports.map(|import| folder.join(import)));
+        let _ = write!(
+            text,
+            "\n\nProject instructions from {}:\n{content}",
+            path.display()
+        );
+    }
+    text
+}
+
+/// A temporary file only this user can read.
+fn private_file(content: &impl Display) -> Result<NamedTempFile> {
+    let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+    write!(file, "{content}")?;
+    file.flush()?;
+    Ok(file)
+}
+
+/// Hooks see every call, including those the user's allow-rules would let run
+/// without asking. If a hook fails, the `ask` rules still bring changes to the
+/// prompt tool.
+fn settings(helper: &Path, config: &Path) -> Value {
+    let hooks = json!([{ "matcher": "*", "hooks": [{
+        "type": "command",
+        "command": helper,
+        "args": [json!(HELPER_FLAG), json!("hook"), json!(config)],
+        // A day, so that a person has time to answer.
+        "timeout": 86400,
+    }]}]);
+    let ask = [
+        "Bash",
+        "PowerShell",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "WebFetch",
+        "WebSearch",
+    ];
+    json!({ "disableAllHooks": false, "disableSkillShellExecution": true,
+        "permissions": { "ask": ask }, "hooks": {
+        "PreToolUse": hooks,
+        "PostToolUse": hooks,
+        "PostToolUseFailure": hooks,
+    }})
+}
+
+/// Takes one question to the gate and answers it.
+async fn respond(
+    gate: Arc<Gate>,
+    question: Question,
+    cwd: PathBuf,
+    events: mpsc::UnboundedSender<AgentEvent>,
+) {
+    let verdict = match question.kind {
+        Kind::After => {
+            gate.done(&question.id).await;
+            Verdict::Pass
+        }
+        kind => {
+            let call = call(&question.tool, &question.input, question.id, &cwd);
+            let prompted = kind == Kind::Prompt;
+            match gate.decide(call, &events, prompted).await {
+                // The CLI is waiting for a yes, and no opinion isn't one.
+                Verdict::Pass if prompted => Verdict::Deny("Nothing approved this.".to_owned()),
+                verdict => verdict,
+            }
+        }
+    };
+    let _ = question.reply.send(verdict);
+}
+
+/// Describes a tool call for the gate and the person approving it.
+fn call(tool: &str, input: &Value, id: String, cwd: &Path) -> Call {
+    let (kind, label) = step(tool, input, cwd);
     let verb = match kind {
         StepKind::Command => "Run",
         StepKind::Edit => "Edit",
@@ -413,14 +570,85 @@ fn approval(question: Question, cwd: &Path) -> ApprovalRequest {
     // Say which tool it is, unless the command or file already says it.
     let subject = match kind {
         StepKind::Command | StepKind::Edit => label,
-        _ if label == question.tool => label,
-        _ => format!("{} on {label}", question.tool),
+        _ if label == tool => label,
+        _ => format!("{tool} on {label}"),
     };
-    ApprovalRequest {
+    Call {
+        id,
         verb: verb.to_owned(),
         subject,
-        reply: question.reply,
+        detail: detail(tool, input),
+        effect: effect(tool, input, cwd),
     }
+}
+
+/// Unknown tools count as commands, which could change anything.
+fn effect(tool: &str, input: &Value, cwd: &Path) -> Effect {
+    let file = |key: &str| match input[key].as_str() {
+        Some(path) => Effect::Files(vec![cwd.join(path)]),
+        // A write that names no file could go anywhere.
+        None => Effect::Command,
+    };
+    match tool {
+        "Read" | "Glob" | "Grep" | "LS" | "NotebookRead" | "TodoWrite" | "Task" | "Agent"
+        | "TaskOutput" | "TaskStop" | "BashOutput" | "KillShell" | "ToolSearch" | "Skill"
+        | "ExitPlanMode" | "AskUserQuestion" => Effect::Read,
+        "Edit" | "Write" | "MultiEdit" => file("file_path"),
+        "NotebookEdit" => file("notebook_path"),
+        "WebFetch" | "WebSearch" => Effect::Outside,
+        _ if tool.starts_with("mcp__multiharness__") => Effect::Read,
+        _ => Effect::Command,
+    }
+}
+
+const MAX_DETAIL: usize = 20_000;
+
+/// The exact parameters of a call.
+fn detail(tool: &str, input: &Value) -> String {
+    let field = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let marked = |mark: &str, value: &Value| -> String {
+        field(value)
+            .lines()
+            .map(|line| format!("\n{mark} {line}"))
+            .collect()
+    };
+    let change =
+        |edit: &Value| marked("-", &edit["old_string"]) + &marked("+", &edit["new_string"]);
+    let every = |edit: &Value| {
+        match edit["replace_all"] == true {
+            true => "\nReplaces EVERY occurrence (replace_all)",
+            false => "",
+        }
+        .to_owned()
+    };
+    let mut text = match tool {
+        "Bash" | "PowerShell" => {
+            let mut text = String::new();
+            // First, so that a long command can't push it out of sight.
+            if input["dangerouslyDisableSandbox"] == true {
+                text.push_str("WARNING: dangerouslyDisableSandbox, runs outside the sandbox\n");
+            }
+            text.push_str(&field(&input["command"]));
+            if let Some(description) = input["description"].as_str() {
+                let _ = write!(text, "\n\nAgent's description: {description}");
+            }
+            text
+        }
+        "Edit" => field(&input["file_path"]) + &every(input) + &change(input),
+        "MultiEdit" => {
+            let edits = input["edits"].as_array().into_iter().flatten();
+            let edits = edits.map(|edit| every(edit) + &change(edit));
+            field(&input["file_path"]) + &edits.collect::<String>()
+        }
+        "Write" => field(&input["file_path"]) + &marked("+", &input["content"]),
+        _ => format!("{input:#}"),
+    };
+    if let Some((end, _)) = text.char_indices().nth(MAX_DETAIL - 1) {
+        let hidden = text[end..].chars().count();
+        text.truncate(end);
+        let _ = write!(text, "…\n[{hidden} more characters not shown]");
+    }
+    text
 }
 
 #[cfg(test)]
@@ -441,6 +669,14 @@ mod tests {
     #[test]
     fn a_result_without_usage_has_no_totals() {
         assert_eq!(totals(&json!({ "modelUsage": {} })), None);
+    }
+
+    #[test]
+    fn a_subagents_results_are_counted() {
+        let line = json!({ "type": "user", "parent_tool_use_id": "t1", "message": { "content":
+            [{ "type": "tool_result", "tool_use_id": "t2", "is_error": true }] } });
+        assert_eq!(results(&line).collect::<Vec<_>>(), ["t2"]);
+        assert!(parse(&line, Path::new("/p")).is_empty());
     }
 
     #[test]
@@ -471,6 +707,74 @@ mod tests {
             [{ "type": "tool_use", "name": "Bash", "input": { "command": "ls" } }] } });
         assert!(matches!(&parse(&line, Path::new("/p"))[..],
             [AgentEvent::TaskNote { line, .. }] if line == "ls"));
+    }
+
+    #[test]
+    fn tools_are_sorted_by_what_they_can_touch() {
+        let of = |tool: &str, input: Value| effect(tool, &input, Path::new("/p"));
+        for tool in [
+            "Read",
+            "Grep",
+            "Task",
+            "Skill",
+            "mcp__multiharness__approve",
+        ] {
+            assert_eq!(of(tool, json!({})), Effect::Read, "{tool}");
+        }
+        for tool in ["Bash", "PowerShell", "mcp__github__push", "SomethingNew"] {
+            assert_eq!(of(tool, json!({})), Effect::Command, "{tool}");
+        }
+        for tool in ["WebFetch", "WebSearch"] {
+            assert_eq!(of(tool, json!({})), Effect::Outside, "{tool}");
+        }
+        let a = Effect::Files(vec![Path::new("/p").join("a.rs")]);
+        for tool in ["Edit", "Write", "MultiEdit"] {
+            assert_eq!(of(tool, json!({ "file_path": "a.rs" })), a, "{tool}");
+        }
+        assert_eq!(of("NotebookEdit", json!({ "notebook_path": "a.rs" })), a);
+        assert_eq!(of("Write", json!({})), Effect::Command);
+    }
+
+    #[test]
+    fn the_detail_shows_exact_parameters() {
+        let bash = json!({ "command": "ls -a", "description": "List" });
+        assert_eq!(detail("Bash", &bash), "ls -a\n\nAgent's description: List");
+        let unsandboxed = json!({ "command": "ls", "dangerouslyDisableSandbox": true });
+        assert!(detail("Bash", &unsandboxed).starts_with("WARNING: dangerouslyDisableSandbox"));
+        let all = json!({ "file_path": "/p/a", "old_string": "x", "new_string": "y",
+            "replace_all": true });
+        assert!(detail("Edit", &all).contains("EVERY occurrence"));
+        let edit = json!({ "file_path": "/p/a", "old_string": "x\ny", "new_string": "z" });
+        assert_eq!(detail("Edit", &edit), "/p/a\n- x\n- y\n+ z");
+        let multi = json!({ "file_path": "/p/a", "edits": [
+            { "old_string": "1", "new_string": "2" }, { "old_string": "3", "new_string": "4" }] });
+        assert_eq!(detail("MultiEdit", &multi), "/p/a\n- 1\n+ 2\n- 3\n+ 4");
+        let write = json!({ "file_path": "/p/a", "content": "x\ny\n" });
+        assert_eq!(detail("Write", &write), "/p/a\n+ x\n+ y");
+        assert!(detail("Other", &json!({ "k": 1 })).contains("\"k\": 1"));
+        let long = json!({ "command": "é".repeat(MAX_DETAIL + 5) });
+        let cut = detail("Bash", &long);
+        assert!(
+            cut.ends_with("…\n[6 more characters not shown]"),
+            "{}",
+            &cut[cut.len() - 40..]
+        );
+    }
+
+    #[test]
+    fn memory_follows_imports_only_inside_the_project() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "hunter2").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let import = format!("@more.md @{}", secret.display());
+        std::fs::write(project.path().join("CLAUDE.md"), import).unwrap();
+        std::fs::write(project.path().join("more.md"), "kumquat @CLAUDE.md").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, project.path().join("CLAUDE.local.md")).unwrap();
+        let text = memory(project.path());
+        assert_eq!(text.matches("kumquat").count(), 1);
+        assert!(!text.contains("hunter2"));
     }
 
     #[test]

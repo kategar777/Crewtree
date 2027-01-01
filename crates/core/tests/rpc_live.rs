@@ -1,7 +1,7 @@
 //! Talks to the real, signed-in Codex and Antigravity. Costs a little of each
 //! account's quota, so it only runs when MULTIHARNESS_TEST_LIVE is set.
 
-use multiharness_core::agent::{Adapter, AgentEvent, Approvals, RunRequest};
+use multiharness_core::agent::{Adapter, AgentEvent, Answer, Approvals, RunRequest};
 use multiharness_core::process::find_program;
 use multiharness_core::rpc::{Antigravity, Codex};
 
@@ -14,6 +14,7 @@ async fn answer(adapter: &dyn Adapter) {
             session_id: None,
             approvals: Approvals::AlwaysDeny,
             model: None,
+            ..RunRequest::default()
         })
         .unwrap();
     let mut reply = String::new();
@@ -70,7 +71,9 @@ async fn plan_changes_nothing_and_full_access_does_not_ask() {
                     prompt: "Create a file named made.txt containing the word ok.".to_owned(),
                     session_id: None,
                     approvals,
+                    full_access_confirmed: approvals == Approvals::FullAccess,
                     model: None,
+                    ..RunRequest::default()
                 })
                 .unwrap();
             while let Some(event) = run.events.recv().await {
@@ -107,13 +110,14 @@ async fn codex_asks_before_writing() {
             session_id: None,
             approvals: Approvals::AskFirst,
             model: None,
+            ..RunRequest::default()
         })
         .unwrap();
     while let Some(event) = run.events.recv().await {
         match event {
             AgentEvent::Approval(ask) => {
                 println!("asked: {} {}", ask.verb, ask.subject);
-                let _ = ask.reply.send(true);
+                let _ = ask.reply.send(Answer::Allow);
             }
             AgentEvent::StepStarted { kind, label, .. } => println!("step: {kind:?} {label}"),
             AgentEvent::StepDone { ok, output, .. } => println!("done: {ok} {output}"),

@@ -21,6 +21,7 @@ colors![
     add = 0x5FCB8B,
     del = 0xF2807A,
     wait = 0xF2B84B,
+    plan = 0x6CB2F5,
     claude = 0xE38DB4,
 ];
 

@@ -14,7 +14,10 @@ class H(http.server.BaseHTTPRequestHandler):
         msgs=body.get("messages",[]); last=msgs[-1] if msgs else {}
         c=last.get("content"); tr=isinstance(c,list) and any(b.get("type")=="tool_result" for b in c)
         txt=json.dumps(c)
-        if tr: blocks=[("text","The command ran. **Done.**")]
+        # "two-step" asks for a second command once the first has run.
+        done=sum(b.get("type")=="tool_result" for m in msgs if isinstance(m.get("content"),list) for b in m["content"])
+        if tr and done==1 and "two-step" in json.dumps(msgs): blocks=[("tool_use",{"id":"toolu_%d"%time.time_ns(),"name":"Bash","input":{"command":"touch made-by-agent-2.txt && echo hi","description":"Create a second file"}})]
+        elif tr: blocks=[("text","The command ran. **Done.**")]
         elif "slow" in json.dumps(msgs) and body.get("tools"): blocks=[("text","word "*400)]
         elif body.get("tools"): blocks=[("text","I'll create the file, then check it."),("tool_use",{"id":"toolu_%d"%time.time_ns(),"name":"Bash","input":{"command":"touch made-by-agent.txt && echo hi","description":"Create a file"}})]
         else: blocks=[("text","ok")]
