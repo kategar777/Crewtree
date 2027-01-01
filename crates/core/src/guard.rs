@@ -3,6 +3,7 @@
 //! The base is a checkpoint commit (see `git::checkpoint`): its tree is the
 //! files as the agent first saw them, and its parent is HEAD at that moment.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -75,7 +76,7 @@ impl Guard {
         {
             self.git(&["read-tree", &head], Some("now"))?;
         }
-        self.git(&["add", "-A"], Some("now"))?;
+        git::add_all(&self.root, &self.scratch.path().join("now"))?;
         self.git(&["write-tree"], Some("now"))
     }
 
@@ -167,40 +168,163 @@ impl Guard {
 }
 
 /// Makes a separate working copy holding the files as they were at `commit`.
-pub fn add_worktree(folder: &Path, commit: &str, to: &Path) -> Result<()> {
+/// Returns the folder in it that stands for `folder`.
+pub fn add_worktree(folder: &Path, commit: &str, to: &Path) -> Result<PathBuf> {
     let root = git::repository(folder).context("This folder is not a git repository")?;
-    let to = to.to_str().context("The folder's name isn't valid text")?;
+    let prefix = git::line(git::git(folder, &["rev-parse", "--show-prefix"], None)?);
+    let path = to.to_str().context("The folder's name isn't valid text")?;
     git::git(
         &root,
-        &["worktree", "add", "--detach", "-q", to, commit],
+        &["worktree", "add", "--detach", "-q", path, commit],
         None,
     )?;
-    Ok(())
+    let mut inside = to.to_owned();
+    inside.extend(prefix.split('/').filter(|part| !part.is_empty()));
+    // A folder with nothing to record isn't in the commit.
+    std::fs::create_dir_all(&inside)?;
+    Ok(inside)
 }
 
-/// Applies what a copy changed since `base` to `folder`. Either everything
-/// applies or nothing does, and the staging area is left alone.
-pub fn apply_worktree(tree: &Path, base: &str, folder: &Path) -> Result<()> {
+/// Applies what a copy changed since `base` to `folder`. Either everything in
+/// the patch applies or nothing does, and the staging area is left alone.
+/// Returns what can't be carried over, which is then only in the copy.
+pub fn apply_worktree(tree: &Path, base: &str, folder: &Path) -> Result<Vec<String>> {
     let root = git::repository(folder).context("This folder is not a git repository")?;
-    let now = git::checkpoint(tree, "worktree")?.context("The separate copy is gone")?;
-    let patch = git::git(
-        tree,
-        &["diff", "--binary", "--no-renames", base, &now],
-        None,
-    )?;
-    if patch.is_empty() {
-        return Ok(());
+    let tree = git::repository(tree).context("The separate copy is gone")?;
+    let now = git::checkpoint(&tree, "worktree")?.context("The separate copy is gone")?;
+    let links = changed_links(&tree, base, &now)?;
+    let skip: Vec<String> = links
+        .iter()
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect();
+    // Plumbing, so the user's diff settings can't change what is written.
+    let mut args = vec![
+        "diff-tree",
+        "-r",
+        "-p",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        base,
+        &now,
+        "--",
+        ".",
+    ];
+    args.extend(skip.iter().map(String::as_str));
+    let patch = git::git(&tree, &args, None)?;
+    if !patch.is_empty() {
+        apply_patch(&root, &patch)?;
     }
+    let mut left = left_behind(&tree, &now)?;
+    left.extend(links);
+    Ok(left.into_iter().collect())
+}
+
+/// Succeeds without writing if the patch is already in place.
+fn apply_patch(root: &Path, patch: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(&patch)?;
+    file.write_all(patch)?;
     let path = file.path().to_str().context("Bad temporary path")?;
-    git::git(&root, &["apply", "--whitespace=nowarn", path], None)?;
+    let apply = |extra: &[&str]| {
+        let mut args = vec!["-c", "apply.ignoreWhitespace=no", "apply"];
+        args.push("--whitespace=nowarn");
+        args.extend(extra);
+        args.push(path);
+        git::git(root, &args, None)
+    };
+    if let Err(error) = apply(&[])
+        && apply(&["--reverse", "--check"]).is_err()
+    {
+        return Err(error);
+    }
     Ok(())
 }
 
-/// Removes a separate copy, with whatever is in it.
+/// The nested repositories and submodules that moved between two commits.
+fn changed_links(tree: &Path, from: &str, to: &str) -> Result<BTreeSet<String>> {
+    let args = ["diff-tree", "-r", "-z", "--no-renames", from, to];
+    let output = git::git(tree, &args, None)?;
+    let text = String::from_utf8_lossy(&output);
+    let mut fields = text.split('\0');
+    let mut links = BTreeSet::new();
+    // Each change is ":mode mode id id status" and then the path.
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        if change.split(' ').take(2).any(|m| m.ends_with("160000")) {
+            links.insert(path.to_owned());
+        }
+    }
+    Ok(links)
+}
+
+/// What is in a copy that its checkpoint `now` doesn't hold: ignored files,
+/// nested repositories and edits inside submodules.
+fn left_behind(tree: &Path, now: &str) -> Result<BTreeSet<String>> {
+    let list = |args: &[&str]| -> Result<Vec<String>> {
+        let output = git::git(tree, args, None)?;
+        let text = String::from_utf8_lossy(&output);
+        Ok(text
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let mut left = BTreeSet::new();
+    let ignored = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+    ];
+    for path in list(&ignored)? {
+        left.insert(path.trim_end_matches('/').to_owned());
+    }
+    for path in list(&["ls-files", "-z", "--others", "--exclude-standard"])? {
+        if let Some(repository) = path.strip_suffix('/') {
+            left.insert(repository.to_owned());
+        }
+    }
+    for entry in list(&["ls-tree", "-r", "-z", now])? {
+        let Some((info, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if !info.starts_with("160000") {
+            continue;
+        }
+        let inside = tree.join(path);
+        let edited = if inside.join(".git").exists() {
+            let args = [
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ];
+            !git::git(&inside, &args, None)?.is_empty()
+        } else {
+            // Never checked out, so anything in it was put there.
+            std::fs::read_dir(&inside).is_ok_and(|mut entries| entries.next().is_some())
+        };
+        if edited {
+            left.insert(path.to_owned());
+        }
+    }
+    Ok(left)
+}
+
+/// Removes a separate copy, with whatever is in it. `tree` may be a folder
+/// inside the copy.
 pub fn remove_worktree(folder: &Path, tree: &Path) -> Result<()> {
     let root = git::repository(folder).context("This folder is not a git repository")?;
+    let there = tree.ancestors().find(|path| path.is_dir());
+    let tree = there
+        .and_then(git::repository)
+        .context("The separate copy is gone")?;
     let tree = tree
         .to_str()
         .context("The folder's name isn't valid text")?;
@@ -343,6 +467,91 @@ mod tests {
         assert!(apply_worktree(&tree, guard.base(), root).is_err());
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
         assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn the_users_diff_settings_do_not_change_what_is_applied() {
+        let (folder, _) = project();
+        let root = folder.path();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a.txt"), "one\n").unwrap();
+        fs::write(root.join(".gitattributes"), "*.txt diff=shout\n").unwrap();
+        git(root, &["config", "diff.noprefix", "true"]);
+        git(root, &["config", "diff.external", "true"]);
+        git(root, &["config", "diff.shout.textconv", "tr a-z A-Z <"]);
+        let base = checkpoint(root, "test").unwrap().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let tree = away.path().join("copy");
+        add_worktree(root, &base, &tree).unwrap();
+        fs::write(tree.join("d/a.txt"), "agent\n").unwrap();
+        apply_worktree(&tree, &base, root).unwrap();
+        assert_eq!(fs::read_to_string(root.join("d/a.txt")).unwrap(), "agent\n");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn what_cannot_be_brought_back_is_named() {
+        let (folder, _) = project();
+        let root = folder.path();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        let base = checkpoint(root, "test").unwrap().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let tree = away.path().join("copy");
+        add_worktree(root, &base, &tree).unwrap();
+        fs::write(tree.join("a.txt"), "agent\n").unwrap();
+        fs::write(tree.join("run.log"), "kept\n").unwrap();
+        for nested in ["empty", "full"] {
+            fs::create_dir(tree.join(nested)).unwrap();
+            git(&tree.join(nested), &["init", "-q"]);
+            fs::write(tree.join(nested).join("x"), "x\n").unwrap();
+        }
+        git(&tree.join("full"), &["add", "-A"]);
+        git(&tree.join("full"), &["commit", "-qm", "x"]);
+
+        let left = apply_worktree(&tree, &base, root).unwrap();
+        assert_eq!(left, ["empty", "full", "run.log"]);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "agent\n");
+        // Asking again is harmless.
+        assert_eq!(apply_worktree(&tree, &base, root).unwrap(), left);
+    }
+
+    #[test]
+    fn edits_inside_a_submodule_of_the_copy_are_named() {
+        let (source, _) = project();
+        git(source.path(), &["add", "-A"]);
+        let (folder, _) = project();
+        let root = folder.path();
+        let from = source.path().to_str().unwrap();
+        let allow = "protocol.file.allow=always";
+        git(root, &["-c", allow, "submodule", "add", "-q", from, "sub"]);
+        git(root, &["commit", "-qm", "sub"]);
+        let base = checkpoint(root, "test").unwrap().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let tree = away.path().join("copy");
+        add_worktree(root, &base, &tree).unwrap();
+        assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
+        git(&tree, &["-c", allow, "submodule", "update", "--init", "-q"]);
+        assert!(apply_worktree(&tree, &base, root).unwrap().is_empty());
+        fs::write(tree.join("sub/a.txt"), "agent\n").unwrap();
+        assert_eq!(apply_worktree(&tree, &base, root).unwrap(), ["sub"]);
+    }
+
+    #[test]
+    fn a_copy_of_a_subfolder_is_the_same_subfolder() {
+        let (folder, _) = project();
+        let sub = folder.path().join("web");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("page"), "one\n").unwrap();
+        let base = checkpoint(&sub, "test").unwrap().unwrap();
+        let away = tempfile::tempdir().unwrap();
+        let tree = away.path().join("copy");
+        let inside = add_worktree(&sub, &base, &tree).unwrap();
+        assert_eq!(inside, tree.join("web"));
+        fs::write(inside.join("page"), "agent\n").unwrap();
+        apply_worktree(&inside, &base, &sub).unwrap();
+        assert_eq!(fs::read_to_string(sub.join("page")).unwrap(), "agent\n");
+        remove_worktree(&sub, &inside).unwrap();
+        assert!(!tree.exists());
     }
 
     #[test]

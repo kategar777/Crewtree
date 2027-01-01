@@ -823,14 +823,28 @@ impl App {
             .iter()
             .rposition(|block| matches!(block, Block::User { .. }))
             .map_or(0, |at| at + 1);
-        let reply: Vec<_> = blocks[start..]
+        let text = |blocks: &[Block]| {
+            let found: Vec<_> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            found.join("\n\n")
+        };
+        // What follows the last tool step is the plan; before it is narration.
+        let turn = &blocks[start..];
+        let last = turn
             .iter()
-            .filter_map(|block| match block {
-                Block::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let reply = reply.join("\n\n");
+            .rposition(|block| matches!(block, Block::Step { .. }))
+            .map_or(0, |at| at + 1);
+        let mut reply = text(&turn[last..]);
+        if reply.trim().is_empty() {
+            reply = text(turn);
+        }
+        let asked = self.setting(&format!("task:{}", chat.id));
+        let task = if asked.is_empty() { task } else { &asked };
         let Some(folder) = self.chat_folder(chat) else {
             return;
         };
@@ -888,7 +902,9 @@ impl App {
             return None;
         }
         let (stale, task) = self.stale.get(&id)?;
-        Some((id, stale.clone(), task.clone()))
+        let (stale, task) = (stale.clone(), task.clone());
+        let asked = self.setting(&format!("task:{id}"));
+        Some((id, stale, if asked.is_empty() { task } else { asked }))
     }
 
     pub fn reanalyze(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -950,7 +966,11 @@ impl App {
         if self.approval_mode == Approvals::Plan {
             self.set_mode(Approvals::AskFirst);
         }
-        self.submit(format!("{task}\n\nThe plan agreed earlier:\n{plan}"), cx);
+        self.submit_as(
+            "Carry out the plan in a separate copy.".into(),
+            format!("{task}\n\nThe plan agreed earlier:\n{plan}"),
+            cx,
+        );
     }
 
     fn last_reply(&self) -> String {
@@ -1004,8 +1024,7 @@ impl App {
             let to = data
                 .join("worktrees")
                 .join(format!("chat-{chat}-{}", now()));
-            guard::add_worktree(&project, base, &to)?;
-            Ok(to)
+            guard::add_worktree(&project, base, &to)
         });
         let Some(to) = self.report(made) else {
             return false;
@@ -1055,7 +1074,16 @@ impl App {
             return;
         };
         match guard::apply_worktree(&tree, &base, &project) {
-            Ok(()) => {
+            Ok(left) if !left.is_empty() => {
+                // Removing the copy would lose these.
+                self.error = Some(format!(
+                    "Applied the other changes. These can't be carried over and are still \
+                     in {}: {}. Move what you need, then discard the copy.",
+                    tree.display(),
+                    left.join(", ")
+                ));
+            }
+            Ok(_) => {
                 self.leave_worktree(&project, &tree);
                 self.blocks.push(Block::Note {
                     text: "Applied the separate copy's changes".into(),
@@ -1274,14 +1302,23 @@ impl App {
         if prompt.is_empty() || self.running.is_some() {
             return;
         }
-        if self.submit(prompt, cx) {
+        if self.submit(prompt.clone(), cx) {
+            // Buttons send their own messages, so keep what the user asked for.
+            if let Some(id) = self.current {
+                self.save_setting(&format!("task:{id}"), &prompt);
+            }
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
     /// Sends a message in the open chat. `false` if it couldn't be.
-    fn submit(&mut self, mut prompt: String, cx: &mut Context<Self>) -> bool {
+    fn submit(&mut self, prompt: String, cx: &mut Context<Self>) -> bool {
+        self.submit_as(prompt.clone(), prompt, cx)
+    }
+
+    /// Like `submit`, but the transcript shows `shown` instead of the prompt.
+    fn submit_as(&mut self, shown: String, mut prompt: String, cx: &mut Context<Self>) -> bool {
         if self.running.is_some() {
             return false;
         }
@@ -1335,7 +1372,6 @@ impl App {
         };
         let planned = self.planned.remove(&id);
         self.stale.remove(&id);
-        let task = prompt.clone();
         if isolate {
             let had_plan = planned || !self.setting(&format!("plan-base:{id}")).is_empty();
             let plan = self.plan_text();
@@ -1367,11 +1403,11 @@ impl App {
         }
         let generation = live.generation;
         self.blocks.push(Block::User {
-            text: prompt.clone(),
+            text: shown.clone(),
         });
         self.save_open_chat();
         self.scroll.scroll_to_bottom();
-        self.running = Some(self.turn(id, task, None, false));
+        self.running = Some(self.turn(id, shown, None, false));
         cx.spawn(async move |this, cx| {
             let checkpoint = cx
                 .background_executor()

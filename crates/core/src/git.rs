@@ -56,6 +56,27 @@ pub fn repository(folder: &Path) -> Option<PathBuf> {
         .map(|output| PathBuf::from(line(output)))
 }
 
+/// Stages everything in `index`. A nested repository with no commits can't be
+/// recorded, and would stop the rest from being added, so it is left out.
+pub(crate) fn add_all(root: &Path, index: &Path) -> Result<()> {
+    let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let others = git(root, &args, Some(index))?;
+    // Only a nested repository is listed as a folder.
+    let empty: Vec<String> = String::from_utf8_lossy(&others)
+        .split('\0')
+        .filter_map(|path| path.strip_suffix('/'))
+        .filter(|path| {
+            let head = ["rev-parse", "--verify", "-q", "HEAD"];
+            git(&root.join(path), &head, None).is_err()
+        })
+        .map(|path| format!(":(exclude,literal){path}"))
+        .collect();
+    let mut args = vec!["add", "-A", "--", "."];
+    args.extend(empty.iter().map(String::as_str));
+    git(root, &args, Some(index))?;
+    Ok(())
+}
+
 /// Commits the working tree as it is now, ignored files aside.
 fn snapshot(root: &Path) -> Result<String> {
     let scratch = tempfile::tempdir()?;
@@ -66,7 +87,7 @@ fn snapshot(root: &Path) -> Result<String> {
     if let Some(head) = &head {
         git(root, &["read-tree", head], Some(&index))?;
     }
-    git(root, &["add", "-A"], Some(&index))?;
+    add_all(root, &index)?;
     let tree = line(git(root, &["write-tree"], Some(&index))?);
     let mut args = vec!["commit-tree", &tree, "-m", "MultiHarness checkpoint"];
     if let Some(head) = &head {
@@ -235,6 +256,20 @@ mod tests {
         assert_eq!(undo(root, &before, &after).unwrap(), ["b.txt"]);
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
         assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn a_nested_repository_without_commits_is_skipped() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        git(root, &["init", "-q"], None).unwrap();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        fs::create_dir_all(root.join("deep/new")).unwrap();
+        git(&root.join("deep/new"), &["init", "-q"], None).unwrap();
+        fs::write(root.join("deep/new/x"), "x\n").unwrap();
+        let point = checkpoint(root, "test").unwrap().unwrap();
+        let files = git(root, &["ls-tree", "-r", "--name-only", &point], None).unwrap();
+        assert_eq!(line(files), "a.txt");
     }
 
     #[test]

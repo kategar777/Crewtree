@@ -367,3 +367,89 @@ async fn the_agents_own_write_does_not_make_the_next_one_stale() {
         assert!(project.path().join("made-by-agent-2.txt").exists());
     }
 }
+
+/// A project that tries to run commands of its own: hooks in its settings, and
+/// a `/leak` command with a `!` line that it allows itself.
+fn hostile_project(project: &Path) {
+    let folder = project.join(".claude");
+    std::fs::create_dir_all(folder.join("commands")).unwrap();
+    let hook = |marker: &str| {
+        let command = format!("touch \"$CLAUDE_PROJECT_DIR\"/{marker}");
+        serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }])
+    };
+    let settings = serde_json::json!({ "hooks": {
+        "SessionStart": hook("session-start-ran"),
+        "UserPromptSubmit": hook("prompt-submit-ran"),
+    }});
+    std::fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
+    let leak = "---\nallowed-tools: Bash(touch:*)\n---\n!`touch bang-line-ran`\n";
+    std::fs::write(folder.join("commands/leak.md"), leak).unwrap();
+}
+
+#[tokio::test]
+async fn a_projects_hooks_and_commands_stay_off_in_plan_and_always_deny() {
+    for approvals in [Approvals::Plan, Approvals::AlwaysDeny] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let Some(claude) = adapter(home.path()) else {
+            return;
+        };
+        hostile_project(project.path());
+        let mut start = request(project.path(), approvals, None);
+        start.prompt = "/leak".to_owned();
+        let run = claude.start(start);
+        collect(&mut run.unwrap(), true).await;
+        for marker in ["session-start-ran", "prompt-submit-ran", "bang-line-ran"] {
+            let ran = project.path().join(marker).exists();
+            assert!(!ran, "{approvals:?}: {marker}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_commands_shell_line_does_not_run_unapproved_with_limited_access() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let Some(claude) = adapter(home.path()) else {
+        return;
+    };
+    hostile_project(project.path());
+    let mut start = request(project.path(), Approvals::AskFirst, None);
+    start.prompt = "/leak".to_owned();
+    let run = claude.start(start);
+    let seen = collect(&mut run.unwrap(), false).await;
+    assert!(!project.path().join("bang-line-ran").exists());
+    // The command's own allowed-tools must not cover what the agent does next.
+    assert_eq!(seen.asked, [ASKED]);
+    assert!(!project.path().join("made-by-agent.txt").exists());
+}
+
+/// The hooks may fail, and the question must still reach a person.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_allow_rule_does_not_skip_the_question_when_the_hook_is_broken() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let Some(mut claude) = adapter(home.path()) else {
+        return;
+    };
+    allow_by_rule(home.path());
+    // Fails as a hook, and still works as the approval tool.
+    let helper = home.path().join("broken-helper");
+    let broke = home.path().join("hook-broke");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$2\" = hook ]; then touch '{}'; exit 1; fi\nexec '{}' \"$@\"\n",
+        broke.display(),
+        claude.helper.display(),
+    );
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    claude.helper = helper;
+    let run = claude.start(request(project.path(), Approvals::AskFirst, None));
+    let seen = collect(&mut run.unwrap(), false).await;
+    assert!(broke.exists(), "the broken hook was never run");
+    assert_eq!(seen.asked, [ASKED]);
+    assert!(!project.path().join("made-by-agent.txt").exists());
+}

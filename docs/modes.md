@@ -14,15 +14,23 @@ The CLIs (Claude Code, Codex, Antigravity) run the tools. MultiHarness sets each
 
 Pick **Plan**, **Limited** or **Full** by the message box. The mode can't change during a run. A new chat starts in Limited.
 
-- **Plan:** the agent only reads. MultiHarness saves its final reply to `plans/multiharness-plan-<chat id>.md` in the working folder, and offers to carry it out in Limited or Full access. You can edit the file first.
+- **Plan:** the agent only reads. MultiHarness saves the text after its last tool step (or the whole reply, if there is none) to `plans/multiharness-plan-<chat id>.md` in the working folder, with your task, and offers to carry it out in Limited or Full access. You can edit the file first.
 - **Limited access:** each write, command or outside call waits for **Approve** or **Deny**. You can type what to do instead when you deny.
 - **Full access:** calls run without asking and are marked in the chat. You must confirm it. It is never saved, so after a restart the chat is back in Limited.
 
 | CLI | Plan | Limited and Full |
 |---|---|---|
 | Claude Code | Only the `Read`, `Glob` and `Grep` tools. Hooks, slash commands, skill shell lines and other MCP servers are off, and nothing can prompt. | Hooks send every tool call to MultiHarness. `permissions.ask` rules for the shell, edit and web tools send those to the permission tool if a hook fails. |
-| Codex | Read-only sandbox, approval policy `never`, and an instruction to only read. | Read-only sandbox, approval policy `untrusted`. MultiHarness answers what Codex asks. |
-| Antigravity | Its `plan` session mode, an instruction to only read, and any permission request is refused. | MultiHarness answers what it asks. |
+| Codex | See below. | See below. |
+| Antigravity | Switched to a mode called `plan`, told to only read, and any permission request is refused. | Switched to a mode that asks, if the session lists its modes. MultiHarness answers what it asks. |
+
+**Codex** settings (`thread_params` in `rpc.rs`):
+
+- **Plan:** approval policy `never` and a read-only permissions profile of MultiHarness's own. Your MCP servers, plugins, apps, hooks, `notify` and web search are off. Nothing is sent if Codex doesn't report a read-only sandbox.
+- **Limited:** approval policy `untrusted`, read-only sandbox, you as the reviewer. Plugins and apps are off, and your MCP servers' tools are set to prompt.
+- **Full:** approval policy `untrusted` and read-only sandbox, with no other overrides. MultiHarness says yes to what Codex asks.
+
+**Antigravity** mode names are guesses. In Limited and Full, MultiHarness picks `default`, `ask` or `normal`, or else the first mode whose name doesn't contain `plan`, `auto`, `yolo`, `bypass`, `accept` or `full`. If none is left, the run stops with an error. This was never tested on the real Antigravity.
 
 In Limited access MultiHarness asks you. In Full access it says yes. In both, a write or command is first checked for stale files.
 
@@ -35,6 +43,7 @@ Settings in the database:
 | `mode:<chat id>` | `Plan` or `Limited access`. Full access is saved as Limited. |
 | `plan-base:<chat id>` | The snapshot commit a saved plan was made against. Empty when there is none. |
 | `tree:<chat id>` | A separate copy's folder and starting commit, on two lines. Empty when the chat works in the project folder. |
+| `task:<chat id>` | The latest message you typed. Used for the plan file and the stale card's buttons. |
 | `isolate-swarm` | `1` to give swarm runs a separate copy. Turn it on in the Swarm menu. |
 
 Git refs under `refs/multiharness/`: `chat-<id>` (before a run), `chat-<id>-after` (after it), `chat-<id>-plan` (before a plan, then with the plan file taken in), and `worktree` (a separate copy being applied).
@@ -73,7 +82,7 @@ Use a throwaway git repository with a committed file, `a.txt`.
 1. Make a plan in Plan mode.
 2. Edit `a.txt` yourself.
 3. Approve the plan in Limited or Full access. The first write or command should be blocked, and the card should list `M a.txt`.
-4. Try the card's buttons. A separate copy can then be applied to the project or discarded.
+4. Try the card's buttons. A separate copy can then be applied to the project or discarded. If something in it can't be carried over (such as ignored files or edits inside a submodule), the rest is applied and the copy is kept.
 
 ## Automated tests
 
@@ -92,5 +101,9 @@ MULTIHARNESS_TEST_CLAUDE="$(command -v claude)" cargo test --workspace
 - Background commands that write after their call has ended can show up as stale.
 - Folders that aren't git repositories have no stale check.
 - A separate worktree doesn't have the project's ignored files.
-- Codex and Antigravity enforcement, including the stale check, depends on them asking. It was not tested against the real CLIs. Codex's own allow rules or Antigravity's auto-approval could skip the question.
+- Codex and Antigravity enforcement, including the stale check, depends on them asking. It was not tested against the real CLIs. Antigravity's auto-approval could skip the question.
+- In Limited access, your own Codex `allow` rules still run commands without asking and outside the sandbox.
+- Uncommitted edits inside a git submodule never count as stale.
+- In Claude Code Limited and Full access, project hooks still run without approval.
+- If MultiHarness's hook fails, your allow rules for MCP or unlisted tools still apply.
 - Managed Claude Code policies could disable the hook.

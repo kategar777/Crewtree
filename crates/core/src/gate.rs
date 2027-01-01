@@ -96,6 +96,10 @@ impl Gate {
             return Verdict::Pass;
         }
         if matches!(self.mode, Approvals::Plan | Approvals::AlwaysDeny) {
+            // `Read` is local only; anything on the network is `Outside`.
+            if read {
+                return Verdict::Allow;
+            }
             gated(events, &call.id, Access::Blocked);
             return Verdict::Deny(READ_ONLY.to_owned());
         }
@@ -523,6 +527,21 @@ mod tests {
             let run = call("", Effect::Command);
             let yes = answered(&mut s, run, Answer::Allow, || {}).await;
             assert_eq!(yes, Verdict::Allow);
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_answers_yes_to_a_prompted_local_read_only() {
+        for mode in [Approvals::Plan, Approvals::AlwaysDeny] {
+            let mut s = setup(mode, true);
+            let read = s.gate.decide(call("r", Effect::Read), &s.events, true);
+            assert_eq!(read.await, Verdict::Allow);
+            let web = s.gate.decide(call("w", Effect::Outside), &s.events, true);
+            assert!(matches!(web.await, Verdict::Deny(_)));
+            let asked = drain(&mut s)
+                .into_iter()
+                .any(|e| matches!(e, AgentEvent::Approval(_)));
+            assert!(!asked);
         }
     }
 }

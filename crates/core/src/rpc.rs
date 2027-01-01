@@ -3,7 +3,7 @@
 //! Client Protocol). Their permission requests come to the window.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,6 +119,11 @@ impl Peer {
         let id = self.request(method, params).await?;
         loop {
             let reply = self.read().await?;
+            // Nothing can be asked yet; silence would leave the CLI waiting.
+            if let Some(refusal) = refusal(&reply) {
+                self.write(refusal).await?;
+                continue;
+            }
             if reply["id"] == id && reply.get("method").is_none() {
                 if let Some(error) = reply.get("error") {
                     anyhow::bail!("{}", text(&error["message"]));
@@ -127,6 +132,14 @@ impl Peer {
             }
         }
     }
+}
+
+/// The answer to a request from the CLI that can't be served.
+fn refusal(message: &Value) -> Option<Value> {
+    message.get("method")?;
+    let id = message.get("id")?;
+    let error = json!({"code": -32601, "message": "Not supported"});
+    Some(json!({"jsonrpc": "2.0", "id": id, "error": error}))
 }
 
 fn text(value: &Value) -> String {
@@ -170,13 +183,9 @@ async fn open(
         peer.write(json!({"method": "initialized"})).await?;
         let listed = peer.call("model/list", json!({})).await?;
         catalog(models(&listed["data"], "model", "displayName"));
-        // Read-only with "untrusted" makes anything but safe reading ask first.
-        let (policy, sandbox) = match request.mode() {
-            // Nothing to ask about: the sandbox stops any writing.
-            Approvals::Plan | Approvals::AlwaysDeny => ("never", "read-only"),
-            Approvals::AskFirst | Approvals::FullAccess => ("untrusted", "read-only"),
-        };
-        let mut params = json!({"cwd": cwd, "approvalPolicy": policy, "sandbox": sandbox});
+        let config = peer.call("config/read", json!({"cwd": cwd})).await?;
+        let mut params = thread_params(request.mode(), &config["config"]["mcp_servers"]);
+        params["cwd"] = json!(cwd);
         if let Some(model) = &request.model {
             params["model"] = json!(model);
         }
@@ -188,6 +197,10 @@ async fn open(
             None => "thread/start",
         };
         let thread = peer.call(method, params).await?;
+        let locked = matches!(request.mode(), Approvals::Plan | Approvals::AlwaysDeny);
+        if locked && thread["sandbox"]["type"] != "readOnly" {
+            anyhow::bail!("Codex didn't start read-only, so nothing was sent to it.");
+        }
         return Ok((text(&thread["thread"]["id"]), text(&thread["model"])));
     }
     peer.call(
@@ -217,11 +230,82 @@ async fn open(
         peer.call("session/set_model", params).await?;
         model.clone_from(chosen);
     }
-    if matches!(request.mode(), Approvals::Plan | Approvals::AlwaysDeny) {
-        let params = json!({"sessionId": session, "modeId": "plan"});
+    if let Some(mode) = acp_mode(request.mode(), &opened["modes"])? {
+        let params = json!({"sessionId": session, "modeId": mode});
         peer.call("session/set_mode", params).await?;
     }
     Ok((session, model))
+}
+
+/// A permissions profile of our own. Because it denies reading one path (which
+/// doesn't exist), Codex keeps every command in the sandbox, even one that an
+/// `allow` rule of the user's would otherwise run outside it.
+const LOCKED: &str = "multiharness-readonly";
+
+/// What a Codex thread is opened with. `servers` are the user's MCP servers.
+fn thread_params(mode: Approvals, servers: &Value) -> Value {
+    let servers = servers.as_object().into_iter().flatten();
+    // Plugins and apps bring tools that can't be listed here, so they are off.
+    let mut config = json!({"features.plugins": false, "features.apps": false});
+    match mode {
+        Approvals::Plan | Approvals::AlwaysDeny => {
+            let missing = std::env::temp_dir().join("multiharness-no-such-path");
+            let mut files = json!({":root": "read"});
+            files[missing.to_string_lossy().as_ref()] = json!("deny");
+            config["default_permissions"] = json!(LOCKED);
+            config[format!("permissions.{LOCKED}.filesystem")] = files;
+            config["features.hooks"] = json!(false);
+            config["notify"] = json!([]);
+            config["web_search"] = json!("disabled");
+            for (name, _) in servers {
+                config["mcp_servers"][name] = json!({"enabled": false});
+            }
+            // No "sandbox": it would replace the profile.
+            json!({"approvalPolicy": "never", "config": config})
+        }
+        Approvals::AskFirst => {
+            for (name, server) in servers {
+                let mut asking = json!({"default_tools_approval_mode": "prompt"});
+                for (tool, _) in server["tools"].as_object().into_iter().flatten() {
+                    asking["tools"][tool] = json!({"approval_mode": "prompt"});
+                }
+                config["mcp_servers"][name] = asking;
+            }
+            // "untrusted" makes anything but safe reading ask the user.
+            json!({
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
+                "config": config,
+            })
+        }
+        Approvals::FullAccess => {
+            json!({"approvalPolicy": "untrusted", "sandbox": "read-only"})
+        }
+    }
+}
+
+/// The Antigravity mode to switch to, if the session isn't in the right one.
+fn acp_mode(mode: Approvals, modes: &Value) -> Result<Option<String>> {
+    if matches!(mode, Approvals::Plan | Approvals::AlwaysDeny) {
+        return Ok(Some("plan".to_owned()));
+    }
+    let Some(offered) = modes["availableModes"].as_array() else {
+        return Ok(None);
+    };
+    let ids: Vec<String> = offered.iter().map(|m| text(&m["id"])).collect();
+    let loose = ["plan", "auto", "yolo", "bypass", "accept", "full"];
+    let asking = ["default", "ask", "normal"]
+        .into_iter()
+        .find_map(|name| ids.iter().find(|id| id.eq_ignore_ascii_case(name)))
+        .or_else(|| {
+            ids.iter().find(|id| {
+                let id = id.to_lowercase();
+                !loose.iter().any(|word| id.contains(word))
+            })
+        })
+        .context("Antigravity offers no mode that asks before it acts.")?;
+    Ok((modes["currentModeId"] != asking.as_str()).then(|| asking.clone()))
 }
 
 /// What is gathered while one message is answered.
@@ -334,15 +418,17 @@ async fn drive(
                     }
                 } else if let Some(id) = message.get("id") {
                     let params = &message["params"];
-                    match permission(method, params, &request.cwd, &items, &calls) {
+                    let call = if method == ELICIT {
+                        mcp_permission(id, params, &items)
+                    } else {
+                        permission(method, params, &request.cwd, &items, &calls)
+                    };
+                    match call {
                         Some(call) => {
                             let answerer = Answerer::new(id, method, params);
                             ask(&mut asks, gate.clone(), call, events.clone(), answerer);
                         }
-                        None => {
-                            let error = json!({"code": -32601, "message": "Not supported"});
-                            peer.write(json!({"jsonrpc": "2.0", "id": id, "error": error})).await?;
-                        }
+                        None => peer.write(refusal(&message).unwrap_or_default()).await?,
                     }
                 } else if kind == AgentKind::Codex {
                     let item = &message["params"]["item"];
@@ -355,7 +441,9 @@ async fn drive(
                         items.remove(&id);
                         gate.done(&id).await;
                     }
-                    if let Some(current) = turn.as_mut() {
+                    let elsewhere = method == "turn/completed"
+                        && message["params"]["threadId"] != session.as_str();
+                    if let Some(current) = turn.as_mut().filter(|_| !elsewhere) {
                         ended = codex_event(method, &message["params"], current, events);
                     }
                 } else if method == "session/update" {
@@ -458,8 +546,43 @@ fn codex_item(item: &Value, cwd: &Path) -> Option<Item> {
                 detail: capped(&detail.join("\n")),
             })
         }
+        "mcpToolCall" => {
+            let subject = mcp_name(&text(&item["server"]), &text(&item["tool"]));
+            Some(Item {
+                effect: Effect::Outside,
+                detail: capped(&item["arguments"].to_string()),
+                subject,
+            })
+        }
         _ => None,
     }
+}
+
+fn mcp_name(server: &str, tool: &str) -> String {
+    format!("{server}: {tool}")
+}
+
+/// Codex asks about an MCP tool with an elicitation, which names no item.
+fn mcp_permission(id: &Value, params: &Value, items: &HashMap<String, Item>) -> Option<Call> {
+    let meta = &params["_meta"];
+    if meta["codex_approval_kind"] != "mcp_tool_call" {
+        return None;
+    }
+    let tool = named(&[&text(&meta["tool_name"]), &text(&params["message"])]);
+    let subject = mcp_name(&text(&params["serverName"]), &tool);
+    let item = items.iter().find(|(_, item)| item.subject == subject);
+    let detail = if meta["tool_params"].is_null() {
+        subject.clone()
+    } else {
+        meta["tool_params"].to_string()
+    };
+    Some(Call {
+        id: item.map_or_else(|| format!("mcp-{id}"), |(id, _)| id.clone()),
+        verb: "Use".to_owned(),
+        detail: capped(&detail),
+        subject,
+        effect: Effect::Outside,
+    })
 }
 
 /// Keeps what an Antigravity tool call has said about itself. Returns its ID
@@ -486,6 +609,23 @@ fn merge(into: &mut Value, from: &Value) {
     }
 }
 
+/// Whether there is at least one place named, all inside the working folder.
+fn all_local(names: &[&str], cwd: &Path) -> bool {
+    !names.is_empty()
+        && names.iter().all(|name| {
+            let path = cwd.join(name);
+            !name.contains("://")
+                && !path.components().any(|part| part == Component::ParentDir)
+                && path.starts_with(cwd)
+        })
+}
+
+fn has_url(tool: &Value) -> bool {
+    ["title", "rawInput", "locations"]
+        .iter()
+        .any(|key| tool[*key].to_string().contains("://"))
+}
+
 /// An Antigravity tool call as the gate sees it.
 fn acp_call(tool: &Value, cwd: &Path) -> Call {
     let list = |key: &str| tool[key].as_array().into_iter().flatten();
@@ -500,7 +640,10 @@ fn acp_call(tool: &Value, cwd: &Path) -> Call {
     }
     let kind = tool["kind"].as_str().unwrap_or_default();
     let (verb, effect) = match kind {
-        "read" | "search" | "think" => ("Use", Effect::Read),
+        // A search can be a web search, so it must name somewhere local.
+        "search" | "think" if all_local(&names, cwd) => ("Use", Effect::Read),
+        "read" if all_local(&names, cwd) || !has_url(tool) => ("Use", Effect::Read),
+        "read" | "search" | "think" => ("Use", Effect::Outside),
         "edit" | "delete" | "move" if !names.is_empty() => {
             let paths = names.iter().map(|name| cwd.join(name)).collect();
             ("Edit", Effect::Files(paths))
@@ -590,10 +733,13 @@ fn permission(
     })
 }
 
+const ELICIT: &str = "mcpServer/elicitation/request";
+
 /// How to answer one permission request.
 struct Answerer {
     id: Value,
     acp: bool,
+    mcp: bool,
     options: Value,
 }
 
@@ -602,12 +748,19 @@ impl Answerer {
         Self {
             id: id.clone(),
             acp: method == "session/request_permission",
+            mcp: method == ELICIT,
             options: params["options"].clone(),
         }
     }
 
     fn reply(&self, allowed: bool) -> Value {
-        let result = if self.acp {
+        let result = if self.mcp {
+            if allowed {
+                json!({"action": "accept", "content": {}})
+            } else {
+                json!({"action": "decline"})
+            }
+        } else if self.acp {
             let wanted = if allowed { "allow_once" } else { "reject_once" };
             let option = self
                 .options
@@ -809,9 +962,7 @@ mod tests {
     fn antigravity_kinds_map_to_effects() {
         let cwd = Path::new("/work");
         let effect = |tool| acp_call(&tool, cwd).effect;
-        for kind in ["read", "search", "think"] {
-            assert_eq!(effect(json!({"kind": kind})), Effect::Read);
-        }
+        assert_eq!(effect(json!({"kind": "read"})), Effect::Read);
         assert_eq!(effect(json!({"kind": "fetch"})), Effect::Outside);
         assert_eq!(effect(json!({"kind": "execute"})), Effect::Command);
         assert_eq!(effect(json!({"kind": "edit"})), Effect::Command);
@@ -824,6 +975,64 @@ mod tests {
             (call.subject.as_str(), call.detail.as_str()),
             ("a", "a\n-x\n+y\n")
         );
+    }
+
+    #[test]
+    fn only_a_local_search_is_reading() {
+        let effect = |tool| acp_call(&tool, Path::new("/work")).effect;
+        let at = |kind: &str, path: &str| json!({"kind": kind, "locations": [{"path": path}]});
+        for kind in ["search", "think"] {
+            assert_eq!(effect(json!({"kind": kind})), Effect::Outside);
+            assert_eq!(effect(at(kind, "src")), Effect::Read);
+            for path in ["/etc", "../x", "https://a.b"] {
+                assert_eq!(effect(at(kind, path)), Effect::Outside);
+            }
+        }
+        assert_eq!(effect(at("read", "/etc/hosts")), Effect::Read);
+        let web = json!({"kind": "read", "rawInput": {"url": "https://a.b"}});
+        assert_eq!(effect(web), Effect::Outside);
+    }
+
+    #[test]
+    fn plan_locks_codex_down_and_limited_asks() {
+        let servers = json!({"a.b": {"tools": {"poke": {"approval_mode": "approve"}}}});
+        for mode in [Approvals::Plan, Approvals::AlwaysDeny] {
+            let params = thread_params(mode, &servers);
+            assert_eq!(params["config"]["default_permissions"], LOCKED);
+            assert_eq!(params["config"]["mcp_servers"]["a.b"]["enabled"], false);
+            assert!(params.get("sandbox").is_none());
+        }
+        let params = thread_params(Approvals::AskFirst, &servers);
+        let server = &params["config"]["mcp_servers"]["a.b"];
+        assert_eq!(server["default_tools_approval_mode"], "prompt");
+        assert_eq!(server["tools"]["poke"]["approval_mode"], "prompt");
+        assert_eq!(params["approvalsReviewer"], "user");
+    }
+
+    #[test]
+    fn antigravity_is_put_in_the_intended_mode() {
+        let modes = |current| {
+            let list = json!([{"id": "yolo"}, {"id": "plan"}, {"id": "default"}]);
+            json!({"currentModeId": current, "availableModes": list})
+        };
+        let pick = |mode, modes: &Value| acp_mode(mode, modes).unwrap();
+        for current in ["plan", "yolo"] {
+            let picked = pick(Approvals::AskFirst, &modes(current));
+            assert_eq!(picked.as_deref(), Some("default"));
+        }
+        assert_eq!(pick(Approvals::FullAccess, &modes("default")), None);
+        assert_eq!(pick(Approvals::AskFirst, &Value::Null), None);
+        assert_eq!(pick(Approvals::Plan, &Value::Null).as_deref(), Some("plan"));
+        let only = json!({"availableModes": [{"id": "autoEdit"}]});
+        assert!(acp_mode(Approvals::AskFirst, &only).is_err());
+    }
+
+    #[test]
+    fn requests_during_setup_get_an_error() {
+        let asked = json!({"id": 3, "method": "x"});
+        assert_eq!(refusal(&asked).unwrap()["id"], 3);
+        assert!(refusal(&json!({"id": 3, "result": {}})).is_none());
+        assert!(refusal(&json!({"method": "x"})).is_none());
     }
 
     #[test]

@@ -541,6 +541,12 @@ impl App {
                 self.changes_card(count, cx),
             ));
         }
+        // A card above the message box shortens the thread. If its end was in
+        // view, keep it there.
+        let end = self.scroll.max_offset().y;
+        if self.scroll.offset().y <= px(1.) - end {
+            self.scroll.scroll_to_bottom();
+        }
         view.child(header)
             .child(
                 div()
@@ -645,9 +651,10 @@ impl App {
                                     this.toggle_menu(Menu::Folders, cx)
                                 })
                                 .h(px(30.))
-                                .px_2()
+                                .px_1()
+                                .gap_1()
                                 .child(icon("folder", 16., color::soft()))
-                                .child(div().max_w(px(160.)).truncate().child(project.clone())),
+                                .child(div().max_w(px(110.)).truncate().child(project.clone())),
                             )
                             .child(self.mode_control(cx))
                             .child(
@@ -655,7 +662,8 @@ impl App {
                                     this.toggle_menu(Menu::Commands, cx)
                                 })
                                 .h(px(30.))
-                                .px_2()
+                                .px_1()
+                                .gap_1()
                                 .child(icon("command", 16., color::soft()))
                                 .child("Commands"),
                             )
@@ -664,37 +672,47 @@ impl App {
                                     this.toggle_menu(Menu::Swarm, cx)
                                 })
                                 .h(px(30.))
-                                .px_2()
+                                .px_1()
+                                .gap_1()
                                 .when(self.swarm != SwarmMode::Off, |b| b.bg(color::sel()))
                                 .child(icon("robot", 16., color::soft()))
                                 .child(self.swarm.name()),
                             )
-                            .child(div().flex_1())
+                            // One group, so that Send never wraps away from the model.
                             .child(
-                                button("agent", cx, |this, _, cx| {
-                                    this.toggle_menu(Menu::Agents, cx)
-                                })
-                                .h(px(30.))
-                                .px_2()
-                                .child(icon("circle-fill", 9., color::claude()))
-                                .child(self.agent.name()),
-                            )
-                            .child(if busy_elsewhere {
                                 div()
-                                    .pr_1()
-                                    .child("Busy in another chat")
-                                    .into_any_element()
-                            } else {
-                                button("model", cx, |this, _, cx| {
-                                    this.toggle_menu(Menu::Models, cx)
-                                })
-                                .h(px(30.))
-                                .px_2()
-                                .child(icon("cpu", 16., color::soft()))
-                                .child(model)
-                                .into_any_element()
-                            })
-                            .child(send),
+                                    .ml_auto()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        button("agent", cx, |this, _, cx| {
+                                            this.toggle_menu(Menu::Agents, cx)
+                                        })
+                                        .h(px(30.))
+                                        .px_1()
+                                        .gap_1()
+                                        .child(icon("circle-fill", 9., color::claude()))
+                                        .child(self.agent.name()),
+                                    )
+                                    .child(if busy_elsewhere {
+                                        div()
+                                            .pr_1()
+                                            .child("Busy in another chat")
+                                            .into_any_element()
+                                    } else {
+                                        button("model", cx, |this, _, cx| {
+                                            this.toggle_menu(Menu::Models, cx)
+                                        })
+                                        .h(px(30.))
+                                        .px_1()
+                                        .gap_1()
+                                        .child(icon("cpu", 16., color::soft()))
+                                        .child(model)
+                                        .into_any_element()
+                                    })
+                                    .child(send),
+                            ),
                     ),
             )
     }
@@ -1521,6 +1539,10 @@ impl App {
         let lines = output.lines().count();
         let summary = if !notes.is_empty() {
             notes.join("\n")
+        } else if access == Some(Access::PendingApproval) {
+            "Waiting".to_owned()
+        } else if access == Some(Access::Blocked) && output.contains(STALE) {
+            "Not run: files changed since analysis".to_owned()
         } else if ok.is_none() {
             if live { "Running\u{2026}" } else { "Stopped" }.to_owned()
         } else if lines == 0 {
@@ -1607,7 +1629,11 @@ impl App {
                 this.answer(&id, true, window, cx)
             }));
         card(color::wait())
-            .child(format!("{verb} this in {project}?"))
+            .child(if self.worktree_here().is_some() {
+                format!("{verb} this in the separate copy of {project}?")
+            } else {
+                format!("{verb} this in {project}?")
+            })
             // The whole command, wrapped: it is what is being approved.
             .child(
                 div()
