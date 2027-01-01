@@ -20,7 +20,7 @@ pub struct Change {
     pub patch: String,
 }
 
-fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
+pub(crate) fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -45,7 +45,7 @@ fn git(folder: &Path, args: &[&str], index: Option<&Path>) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn line(bytes: Vec<u8>) -> String {
+pub(crate) fn line(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 
@@ -87,7 +87,7 @@ pub fn checkpoint(folder: &Path, name: &str) -> Result<Option<String>> {
     Ok(Some(commit))
 }
 
-fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)>> {
+pub(crate) fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)>> {
     let output = git(
         root,
         &["diff", "--no-renames", "--name-status", "-z", from, to],

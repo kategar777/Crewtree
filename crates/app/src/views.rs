@@ -9,8 +9,9 @@ use gpui_kit::{
     Window, div, px, svg,
 };
 use multiharness_core::activity::Task;
-use multiharness_core::agent::Approvals;
 use multiharness_core::agent::StepKind;
+use multiharness_core::agent::{Access, Approvals};
+use multiharness_core::guard::STALE;
 use multiharness_core::store::{Chat, now};
 use multiharness_core::transcript::Block;
 
@@ -18,7 +19,7 @@ use crate::anim;
 use chrono::{DateTime, Local};
 use multiharness_core::agent::AgentKind;
 
-use crate::app::{App, Menu, Panel, SwarmMode, duration, installed, is_workspace};
+use crate::app::{App, Confirm, Menu, Panel, SwarmMode, duration, installed, is_workspace};
 use crate::palette as color;
 
 type Click = Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>;
@@ -60,6 +61,136 @@ fn clickable(
             cx.stop_propagation();
             click(this, window, cx);
         }))
+}
+
+/// A filled button, for the answer a card expects.
+fn primary(
+    id: &'static str,
+    label: &'static str,
+    cx: &mut Context<App>,
+    click: impl Fn(&mut App, &mut Window, &mut Context<App>) + 'static,
+) -> Stateful<Div> {
+    clickable(id, cx, click)
+        .min_h(px(32.))
+        .px_3()
+        .bg(color::ink())
+        .text_color(color::panel())
+        .hover(|style| style.bg(color::soft()))
+        .child(label)
+}
+
+/// An outlined button, for the other answers.
+fn secondary(
+    id: &'static str,
+    label: &'static str,
+    cx: &mut Context<App>,
+    click: impl Fn(&mut App, &mut Window, &mut Context<App>) + 'static,
+) -> Stateful<Div> {
+    button(id, cx, click)
+        .min_h(px(32.))
+        .px_3()
+        .border_1()
+        .border_color(color::line())
+        .child(label)
+}
+
+/// A card that sits on top of the message box.
+fn card(edge: Hsla) -> Div {
+    div()
+        .mx_4()
+        .mb_1()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(px(12.))
+        .bg(color::pop())
+        .border_1()
+        .border_color(edge)
+}
+
+/// A row of a card's buttons, which wraps on a narrow window.
+fn actions() -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap_2()
+}
+
+/// Dims the window behind a dialog. Stops short of the title bar, so the
+/// window can still be moved and closed.
+fn modal(shade: &'static str, appear: &'static str, dialog: Div) -> Div {
+    div()
+        .absolute()
+        .top(px(44.))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .occlude()
+        .child(anim::fade(
+            shade,
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::rgba(0x0000_0099))
+                .child(anim::appear(appear, dialog)),
+        ))
+}
+
+/// The box a dialog is written in, with its title and words.
+fn dialog(title: String, words: String) -> Div {
+    div()
+        .w(px(380.))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .rounded(px(16.))
+        .bg(color::pop())
+        .border_1()
+        .border_color(color::line())
+        .child(
+            div()
+                .text_size(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
+        )
+        .child(div().text_color(color::soft()).child(words))
+}
+
+/// The colour that marks a mode.
+fn mode_tint(mode: Approvals) -> Hsla {
+    match mode {
+        Approvals::Plan => color::plan(),
+        Approvals::FullAccess => color::del(),
+        _ => color::wait(),
+    }
+}
+
+/// The small tag on a step that says how it was let through, or not.
+fn access_tag(access: Access) -> impl IntoElement {
+    let (words, tint) = match access {
+        Access::PendingApproval => ("waiting for approval", color::wait()),
+        Access::Approved => ("approved", color::add()),
+        Access::Denied => ("denied", color::del()),
+        Access::Auto => ("ran without asking", color::soft()),
+        Access::Blocked => ("blocked", color::del()),
+    };
+    div()
+        .flex_none()
+        .px_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(tint.opacity(0.4))
+        .font_family(color::SANS)
+        .text_size(px(11.))
+        .text_color(tint)
+        .child(words)
 }
 
 /// "Today", "Yesterday" or the date, in local time.
@@ -183,6 +314,7 @@ impl Render for App {
                     ),
             )
             .children(self.update_popup_view(cx))
+            .children(self.confirm_view(cx))
     }
 }
 
@@ -428,7 +560,12 @@ impl App {
         let approval = self
             .running_here()
             .and_then(|running| running.approvals.first())
-            .map(|request| (request.verb.clone(), request.subject.clone()));
+            .map(|request| ApprovalCard {
+                id: request.id.clone(),
+                verb: request.verb.clone(),
+                subject: request.subject.clone(),
+                detail: request.detail.clone(),
+            });
         let project = self
             .project_of(self.project)
             .map_or_else(|| "New folder".to_owned(), |project| project.name());
@@ -439,11 +576,6 @@ impl App {
             .map_or_else(|| "Default model".to_owned(), |m| m.name.clone());
         let busy_here = self.running_here().is_some();
         let busy_elsewhere = self.running.is_some() && !busy_here;
-        // Full access stands out, as nothing will be asked.
-        let access_tint = match self.approval_mode {
-            Approvals::FullAccess => color::wait(),
-            _ => color::soft(),
-        };
         let send = if busy_here {
             clickable("stop", cx, |this, _, cx| this.cancel(cx)).child(icon(
                 "stop-fill",
@@ -472,10 +604,17 @@ impl App {
                 self.menus(cx)
                     .map(|menu| anim::appear(format!("menu-{}", self.menu_key()), menu)),
             )
-            .when_some(approval, |stack, (verb, subject)| {
+            .when_some(self.worktree_bar(cx), |stack, bar| stack.child(bar))
+            .when_some(self.stale_card(cx), |stack, stale| {
+                stack.child(anim::appear("stale", stale))
+            })
+            .when_some(self.plan_bar(cx), |stack, bar| {
+                stack.child(anim::appear("plan-ready", bar))
+            })
+            .when_some(approval, |stack, request| {
                 stack.child(anim::appear(
-                    format!("approval-{subject}"),
-                    self.approval_bar(verb, subject.clone(), project.clone(), cx),
+                    format!("approval-{}", request.id),
+                    self.approval_bar(request, &project, cx),
                 ))
             })
             .child(
@@ -487,7 +626,7 @@ impl App {
                     .rounded(px(22.))
                     .bg(color::raised())
                     .border_1()
-                    .border_color(color::line())
+                    .border_color(mode_tint(self.approval_mode).opacity(0.35))
                     .child(
                         Textarea::new(&self.input)
                             .appearance(false)
@@ -510,17 +649,7 @@ impl App {
                                 .child(icon("folder", 16., color::soft()))
                                 .child(div().max_w(px(160.)).truncate().child(project.clone())),
                             )
-                            .child(
-                                button("approvals", cx, |this, _, cx| this.cycle_approvals(cx))
-                                    .h(px(30.))
-                                    .px_2()
-                                    .child(icon("shield-check", 16., access_tint))
-                                    .child(
-                                        div()
-                                            .text_color(access_tint)
-                                            .child(self.approval_mode.name()),
-                                    ),
-                            )
+                            .child(self.mode_control(cx))
                             .child(
                                 button("commands", cx, |this, _, cx| {
                                     this.toggle_menu(Menu::Commands, cx)
@@ -568,6 +697,207 @@ impl App {
                             .child(send),
                     ),
             )
+    }
+
+    /// The three modes side by side, with the one in use filled.
+    fn mode_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut control = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(color::line());
+        for (mode, id, label) in [
+            (Approvals::Plan, "mode-plan", "Plan"),
+            (Approvals::AskFirst, "mode-limited", "Limited"),
+            (Approvals::FullAccess, "mode-full", "Full"),
+        ] {
+            let chosen = self.approval_mode == mode;
+            let click = move |this: &mut App, _: &mut Window, cx: &mut Context<App>| {
+                this.choose_mode(mode, cx)
+            };
+            let segment = if chosen {
+                let tint = mode_tint(mode);
+                clickable(id, cx, click)
+                    .bg(tint.opacity(0.2))
+                    .text_color(tint)
+            } else {
+                button(id, cx, click)
+            };
+            control = control.child(segment.h(px(24.)).px_2().text_size(px(13.)).child(label));
+        }
+        control
+    }
+
+    /// Offers to carry out the plan just made.
+    fn plan_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.plan_ready() {
+            return None;
+        }
+        let mut buttons = actions()
+            .child(secondary(
+                "plan-limited",
+                "Limited access",
+                cx,
+                |this, window, cx| this.approve_plan(Approvals::AskFirst, window, cx),
+            ))
+            .child(secondary(
+                "plan-full",
+                "Full access",
+                cx,
+                |this, window, cx| this.approve_plan(Approvals::FullAccess, window, cx),
+            ));
+        let mut bar = card(color::plan()).child("Plan ready. Approve and run it with:");
+        if let Some(file) = self.plan_file() {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            bar = bar.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(color::soft())
+                    .child(format!("Saved to plans/{name}")),
+            );
+            buttons = buttons.child(secondary("plan-open", "Open plan", cx, |this, _, cx| {
+                this.open_plan(cx)
+            }));
+        }
+        Some(bar.child(buttons))
+    }
+
+    /// Says a write was blocked because the files moved on, and what can be done.
+    fn stale_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let stale = self.stale_here()?;
+        let mut changed = div()
+            .id("stale-files")
+            .max_h(px(140.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .font_family(color::MONO)
+            .text_size(px(12.))
+            .text_color(color::soft());
+        for file in &stale.files {
+            changed = changed.child(
+                div()
+                    .flex_none()
+                    .child(format!("{} {}", file.status, file.path)),
+            );
+        }
+        if !stale.commits.is_empty() {
+            changed = changed.child(
+                div()
+                    .flex_none()
+                    .mt_1()
+                    .text_color(color::faint())
+                    .child("Commits"),
+            );
+            for commit in &stale.commits {
+                changed = changed.child(div().flex_none().child(commit.clone()));
+            }
+        }
+        let buttons = actions()
+            .child(primary(
+                "stale-reanalyze",
+                "Re-analyze & refresh plan (recommended)",
+                cx,
+                |this, window, cx| this.reanalyze(window, cx),
+            ))
+            .child(secondary(
+                "stale-worktree",
+                "Run in separate worktree",
+                cx,
+                |this, window, cx| this.run_in_worktree(window, cx),
+            ))
+            .child(secondary(
+                "stale-force",
+                "Force apply",
+                cx,
+                |this, _, cx| this.force_apply(cx),
+            ))
+            .child(
+                button("stale-dismiss", cx, |this, _, cx| this.dismiss_stale(cx))
+                    .min_h(px(32.))
+                    .px_2()
+                    .text_color(color::faint())
+                    .child("Dismiss"),
+            );
+        Some(
+            card(color::wait())
+                .child("The files changed after the plan was made, so the write was blocked.")
+                .child(
+                    div()
+                        .font_family(color::MONO)
+                        .text_size(px(11.))
+                        .text_color(color::wait())
+                        .child(STALE),
+                )
+                .child(changed)
+                .child(buttons),
+        )
+    }
+
+    /// While a chat works in its own copy, says where and how to bring it back.
+    fn worktree_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let path = self.worktree_here()?;
+        if self.running_here().is_some() {
+            return None;
+        }
+        let buttons = actions()
+            .child(secondary(
+                "worktree-apply",
+                "Apply to project",
+                cx,
+                |this, _, cx| this.apply_worktree(cx),
+            ))
+            .child(secondary(
+                "worktree-discard",
+                "Discard",
+                cx,
+                |this, _, cx| this.discard_worktree(cx),
+            ));
+        Some(
+            card(color::line())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .child(format!("Working in a separate copy: {}", path.display())),
+                )
+                .child(buttons),
+        )
+    }
+
+    /// Asks before something that is hard to take back.
+    fn confirm_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (title, words, yes) = match self.confirm? {
+            Confirm::FullAccess { .. } => (
+                "Enable Full access?",
+                "Commands, edits and outside calls will run without asking for your approval. \
+                 Each one is listed in the chat, and Stop interrupts the run.",
+                "Confirm & Enable Full Access",
+            ),
+            Confirm::ForceApply => (
+                "Apply over the changed files?",
+                "The edits will be applied against the files as they are now, including what \
+                 changed after the plan was made.",
+                "Force apply",
+            ),
+            Confirm::Discard => (
+                "Discard the separate copy?",
+                "Changes in the copy that were not applied to the project will be lost.",
+                "Discard",
+            ),
+        };
+        let buttons = actions()
+            .child(secondary("confirm-no", "Cancel", cx, |this, _, cx| {
+                this.confirm_no(cx)
+            }))
+            .child(primary("confirm-yes", yes, cx, |this, window, cx| {
+                this.confirm_yes(window, cx)
+            }));
+        let dialog = dialog(title.to_owned(), words.to_owned()).child(buttons);
+        Some(modal("confirm-shade", "confirm-card", dialog))
     }
 
     /// Changes when another menu opens, so that it animates in too.
@@ -632,44 +962,8 @@ impl App {
             }
             _ => buttons.child(later("Close", cx)),
         };
-        let card = div()
-            .w(px(380.))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(px(16.))
-            .bg(color::pop())
-            .border_1()
-            .border_color(color::line())
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(title),
-            )
-            .child(div().text_color(color::soft()).child(words))
-            .child(buttons);
-        // Stops short of the title bar, so the window can still be moved and closed.
-        Some(
-            div()
-                .absolute()
-                .top(px(44.))
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .occlude()
-                .child(anim::fade(
-                    "update-shade",
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui_kit::rgba(0x0000_0099))
-                        .child(anim::appear("update-card", card)),
-                )),
-        )
+        let dialog = dialog(title, words).child(buttons);
+        Some(modal("update-shade", "update-card", dialog))
     }
 
     fn header_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -848,6 +1142,20 @@ impl App {
                             .into_any_element(),
                         );
                     }
+                    rows.push(
+                        row(
+                            ("swarm-isolate", 0),
+                            cx,
+                            Box::new(|this, _, cx| this.toggle_isolation(cx)),
+                        )
+                        .child(div().flex_1().child("Separate worktree for swarm runs"))
+                        .child(
+                            div()
+                                .text_color(color::faint())
+                                .child(if self.isolate_swarm { "on" } else { "off" }),
+                        )
+                        .into_any_element(),
+                    );
                 }
                 Menu::Models => {
                     let choices = std::iter::once((None, "Default model".to_owned())).chain(
@@ -1128,6 +1436,7 @@ impl App {
                 label,
                 ok,
                 output,
+                access,
             } => {
                 let step = StepBlock {
                     index,
@@ -1136,6 +1445,7 @@ impl App {
                     label,
                     ok: *ok,
                     output,
+                    access: *access,
                 };
                 self.step_view(step, cx)
             }
@@ -1156,6 +1466,7 @@ impl App {
             label,
             ok,
             output,
+            access,
         } = block;
         let live = ok.is_none() && self.running_here().is_some();
         let dot = if live {
@@ -1196,7 +1507,8 @@ impl App {
                 .truncate()
                 .text_color(color::soft())
                 .child(format!("({})", first_line(label, 90))),
-        );
+        )
+        .children(access.map(access_tag));
         // A running subagent shows what it is doing under its own call.
         let notes: Vec<String> = self
             .current
@@ -1252,59 +1564,63 @@ impl App {
         .into_any_element()
     }
 
+    /// The call waiting for an answer, shown in full.
     fn approval_bar(
         &self,
-        verb: String,
-        subject: String,
-        project: String,
+        request: ApprovalCard,
+        project: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        div()
-            .mx_4()
-            .p_3()
+        let ApprovalCard {
+            id,
+            verb,
+            subject,
+            detail,
+        } = request;
+        let mut exact = div()
+            .id("detail")
+            .max_h(px(200.))
+            .overflow_y_scroll()
+            .p_2()
             .flex()
-            .items_center()
-            .gap_3()
-            .rounded_t(px(16.))
-            .bg(color::pop())
-            .border_1()
-            .border_color(color::wait())
+            .flex_col()
+            .rounded(px(8.))
+            .bg(color::bg())
+            .font_family(color::MONO)
+            .text_size(px(12.));
+        for line in detail.lines() {
+            let tint = match line.as_bytes().first() {
+                Some(b'+') => color::add(),
+                Some(b'-') => color::del(),
+                _ => color::soft(),
+            };
+            // A space keeps an empty line's height.
+            let shown = if line.is_empty() { " " } else { line };
+            exact = exact.child(div().flex_none().text_color(tint).child(shown.to_owned()));
+        }
+        let deny = id.clone();
+        let buttons = actions()
+            .child(secondary("deny", "Deny", cx, move |this, window, cx| {
+                this.answer(&deny, false, window, cx)
+            }))
+            .child(primary("allow", "Approve", cx, move |this, window, cx| {
+                this.answer(&id, true, window, cx)
+            }));
+        card(color::wait())
+            .child(format!("{verb} this in {project}?"))
+            // The whole command, wrapped: it is what is being approved.
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(format!("{verb} this in {project}?"))
-                    // The whole command, wrapped: it is what is being approved.
-                    .child(
-                        div()
-                            .id("subject")
-                            .max_h(px(160.))
-                            .overflow_y_scroll()
-                            .font_family(color::MONO)
-                            .text_size(px(13.))
-                            .child(subject),
-                    ),
+                    .id("subject")
+                    .max_h(px(100.))
+                    .overflow_y_scroll()
+                    .font_family(color::MONO)
+                    .text_size(px(13.))
+                    .child(subject),
             )
-            .child(
-                button("deny", cx, |this, _, cx| this.answer(false, cx))
-                    .h(px(32.))
-                    .px_3()
-                    .border_1()
-                    .border_color(color::line())
-                    .child("Deny"),
-            )
-            .child(
-                clickable("allow", cx, |this, _, cx| this.answer(true, cx))
-                    .h(px(32.))
-                    .px_3()
-                    .bg(color::ink())
-                    .text_color(color::panel())
-                    .hover(|style| style.bg(color::soft()))
-                    .child("Allow once"),
-            )
+            .when(!detail.is_empty(), |card| card.child(exact))
+            .child(Textarea::new(&self.feedback).aria_label("Feedback"))
+            .child(buttons)
     }
 
     fn changes_card(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1474,6 +1790,14 @@ impl App {
     }
 }
 
+/// What the approval card shows of the request it answers.
+struct ApprovalCard {
+    id: String,
+    verb: String,
+    subject: String,
+    detail: String,
+}
+
 /// The parts of a `Block::Step`.
 struct StepBlock<'a> {
     index: usize,
@@ -1482,6 +1806,7 @@ struct StepBlock<'a> {
     label: &'a str,
     ok: Option<bool>,
     output: &'a str,
+    access: Option<Access>,
 }
 
 fn tool_name(kind: StepKind) -> &'static str {

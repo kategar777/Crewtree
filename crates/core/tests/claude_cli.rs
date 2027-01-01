@@ -2,12 +2,15 @@
 //! run `tools/fake-anthropic.py`, so that no account or network is used.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use multiharness_core::agent::{
-    Adapter, AgentEvent, Approvals, Finished, Run, RunRequest, StepKind, Totals,
+    Access, Adapter, AgentEvent, Answer, Approvals, Finished, Run, RunRequest, StepKind, Totals,
 };
 use multiharness_core::claude::Claude;
+use multiharness_core::git::checkpoint;
+use multiharness_core::guard::{Guard, STALE, Stale};
 
 fn adapter(home: &Path) -> Option<Claude> {
     let program = PathBuf::from(std::env::var_os("MULTIHARNESS_TEST_CLAUDE")?);
@@ -29,13 +32,28 @@ struct Seen {
     session: String,
     asked: Vec<String>,
     steps: Vec<(StepKind, bool)>,
+    /// The IDs of the steps, in the order they started.
+    ids: Vec<String>,
+    gated: Vec<(String, Access)>,
+    stale: Vec<Stale>,
     text: String,
     finished: Finished,
 }
 
 async fn collect(run: &mut Run, allow: bool) -> Seen {
+    let answer = if allow {
+        Answer::Allow
+    } else {
+        Answer::Deny(String::new())
+    };
+    collect_with(run, || answer.clone()).await
+}
+
+/// Collects one turn, answering whatever is asked with what `answer` returns.
+async fn collect_with(run: &mut Run, mut answer: impl FnMut() -> Answer) -> Seen {
     let (mut session, mut asked, mut steps, mut text) =
         (String::new(), Vec::new(), Vec::new(), String::new());
+    let (mut ids, mut gated, mut stale) = (Vec::new(), Vec::new(), Vec::new());
     let mut kinds = std::collections::HashMap::new();
     let finished = tokio::time::timeout(Duration::from_secs(60), async {
         while let Some(event) = run.events.recv().await {
@@ -44,9 +62,12 @@ async fn collect(run: &mut Run, allow: bool) -> Seen {
                 AgentEvent::TextDelta(delta) => text.push_str(&delta),
                 AgentEvent::Approval(request) => {
                     asked.push(format!("{} {}", request.verb, request.subject));
-                    request.reply.send(allow).unwrap();
+                    request.reply.send(answer()).unwrap();
                 }
+                AgentEvent::Gated { id, access } => gated.push((id, access)),
+                AgentEvent::Stale(found) => stale.push(found),
                 AgentEvent::StepStarted { id, kind, .. } => {
+                    ids.push(id.clone());
                     kinds.insert(id, kind);
                 }
                 AgentEvent::StepDone { id, ok, .. } => steps.push((kinds[&id], ok)),
@@ -62,9 +83,59 @@ async fn collect(run: &mut Run, allow: bool) -> Seen {
         session,
         asked,
         steps,
+        ids,
+        gated,
+        stale,
         text,
         finished,
     }
+}
+
+const ASKED: &str = "Run touch made-by-agent.txt && echo hi";
+
+/// User settings that would let the command run without anyone being asked,
+/// and that try to switch hooks off.
+fn allow_by_rule(home: &Path) {
+    let folder = home.join(".claude");
+    std::fs::create_dir_all(&folder).unwrap();
+    let settings =
+        r#"{"permissions":{"allow":["Bash(touch:*)","Bash(echo:*)"]},"disableAllHooks":true}"#;
+    std::fs::write(folder.join("settings.json"), settings).unwrap();
+}
+
+/// A repository holding `a.txt`, and a request guarding it as it is now.
+fn guarded(approvals: Approvals) -> (tempfile::TempDir, RunRequest) {
+    let project = tempfile::tempdir().unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(project.path())
+        .status()
+        .unwrap();
+    assert!(git.success());
+    std::fs::write(project.path().join("a.txt"), "one\n").unwrap();
+    let base = checkpoint(project.path(), "test").unwrap().unwrap();
+    let guard = Guard::new(project.path(), &base).unwrap();
+    let mut request = request(project.path(), approvals, None);
+    request.full_access_confirmed = approvals == Approvals::FullAccess;
+    request.guard = Arc::new(Mutex::new(guard));
+    (project, request)
+}
+
+fn change(project: &Path) {
+    std::fs::write(project.join("a.txt"), "mine\n").unwrap();
+}
+
+fn assert_stale(seen: &Seen) {
+    let found = seen.stale.first().expect("nothing was reported stale");
+    assert_eq!(found.code, STALE);
+    assert!(
+        found
+            .files
+            .iter()
+            .any(|f| f.path == "a.txt" && f.status == 'M'),
+        "{:?}",
+        found.files
+    );
 }
 
 fn request(folder: &Path, approvals: Approvals, session: Option<&str>) -> RunRequest {
@@ -74,6 +145,7 @@ fn request(folder: &Path, approvals: Approvals, session: Option<&str>) -> RunReq
         session_id: session.map(str::to_owned),
         approvals,
         model: None,
+        ..RunRequest::default()
     }
 }
 
@@ -173,10 +245,125 @@ async fn full_access_never_asks_and_plan_changes_nothing() {
         let Some(claude) = adapter(home.path()) else {
             return;
         };
-        let run = claude.start(request(project.path(), approvals, None));
+        let mut start = request(project.path(), approvals, None);
+        start.full_access_confirmed = true;
+        let run = claude.start(start);
         let seen = collect(&mut run.unwrap(), false).await;
         assert!(seen.asked.is_empty());
         let made = project.path().join("made-by-agent.txt").exists();
         assert_eq!(made, approvals == Approvals::FullAccess);
+    }
+}
+
+#[tokio::test]
+async fn an_allow_rule_does_not_skip_the_question() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let Some(claude) = adapter(home.path()) else {
+        return;
+    };
+    allow_by_rule(home.path());
+    let run = claude.start(request(project.path(), Approvals::AskFirst, None));
+    let seen = collect(&mut run.unwrap(), false).await;
+    assert_eq!(seen.asked, [ASKED]);
+    assert!(!project.path().join("made-by-agent.txt").exists());
+}
+
+#[tokio::test]
+async fn an_allow_rule_does_not_open_plan_or_always_deny() {
+    for approvals in [Approvals::Plan, Approvals::AlwaysDeny] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let Some(claude) = adapter(home.path()) else {
+            return;
+        };
+        allow_by_rule(home.path());
+        let run = claude.start(request(project.path(), approvals, None));
+        let seen = collect(&mut run.unwrap(), true).await;
+        assert!(
+            seen.asked.is_empty(),
+            "{approvals:?} asked {:?}",
+            seen.asked
+        );
+        let made = project.path().join("made-by-agent.txt").exists();
+        assert!(!made, "{approvals:?} made the file");
+    }
+}
+
+#[tokio::test]
+async fn full_access_asks_until_it_is_confirmed() {
+    for confirmed in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let Some(claude) = adapter(home.path()) else {
+            return;
+        };
+        let mut start = request(project.path(), Approvals::FullAccess, None);
+        start.full_access_confirmed = confirmed;
+        let run = claude.start(start);
+        let seen = collect(&mut run.unwrap(), false).await;
+        let made = project.path().join("made-by-agent.txt").exists();
+        assert_eq!(made, confirmed);
+        if confirmed {
+            assert!(seen.asked.is_empty(), "{:?}", seen.asked);
+            let auto = (seen.ids[0].clone(), Access::Auto);
+            assert!(seen.gated.contains(&auto), "{:?}", seen.gated);
+        } else {
+            assert_eq!(seen.asked, [ASKED]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_changed_file_stops_the_write() {
+    for approvals in [Approvals::AskFirst, Approvals::FullAccess] {
+        let home = tempfile::tempdir().unwrap();
+        let Some(claude) = adapter(home.path()) else {
+            return;
+        };
+        let (project, start) = guarded(approvals);
+        change(project.path());
+        let run = claude.start(start);
+        let seen = collect(&mut run.unwrap(), true).await;
+        let made = project.path().join("made-by-agent.txt").exists();
+        assert!(!made, "{approvals:?} made the file");
+        assert_stale(&seen);
+    }
+}
+
+#[tokio::test]
+async fn a_change_while_waiting_for_approval_stops_the_write() {
+    let home = tempfile::tempdir().unwrap();
+    let Some(claude) = adapter(home.path()) else {
+        return;
+    };
+    let (project, start) = guarded(Approvals::AskFirst);
+    let run = claude.start(start);
+    let seen = collect_with(&mut run.unwrap(), || {
+        change(project.path());
+        Answer::Allow
+    })
+    .await;
+    assert_eq!(seen.asked, [ASKED]);
+    assert!(!project.path().join("made-by-agent.txt").exists());
+    assert_stale(&seen);
+}
+
+#[tokio::test]
+async fn the_agents_own_write_does_not_make_the_next_one_stale() {
+    for approvals in [Approvals::AskFirst, Approvals::FullAccess] {
+        let home = tempfile::tempdir().unwrap();
+        let Some(claude) = adapter(home.path()) else {
+            return;
+        };
+        let (project, mut start) = guarded(approvals);
+        // The fake API makes two commands in a row for this.
+        start.prompt = "Create the file two-step".to_owned();
+        let run = claude.start(start);
+        let seen = collect(&mut run.unwrap(), true).await;
+        assert!(seen.stale.is_empty(), "{approvals:?}: {:?}", seen.stale);
+        assert_eq!(seen.steps, [(StepKind::Command, true); 2], "{approvals:?}");
+        assert!(project.path().join("made-by-agent.txt").exists());
+        assert!(project.path().join("made-by-agent-2.txt").exists());
     }
 }

@@ -11,11 +11,14 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 use multiharness_core::activity::{self, Task};
 use multiharness_core::agent::{
-    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model,
+    Adapter, AgentEvent, AgentKind, Answer, ApprovalRequest, Approvals, Cancel, Finished, Model,
     RunRequest, SlashCommand, Totals,
 };
 use multiharness_core::claude::Claude;
+use multiharness_core::gate::SharedGuard;
 use multiharness_core::git::{self, Change};
+use multiharness_core::guard::{self, Guard, Stale};
+use multiharness_core::plan;
 use multiharness_core::process;
 use multiharness_core::rpc::{Antigravity, Codex};
 use multiharness_core::store::{Chat, Project, RunRecord, Store, now};
@@ -25,15 +28,32 @@ use multiharness_core::update::{self, Install, Update};
 use multiharness_core::workspace;
 use tokio::sync::mpsc::UnboundedSender;
 
-pub fn open_store() -> Result<Store> {
-    let folder = match std::env::var_os("MULTIHARNESS_DATA") {
+/// Where history and separate copies are kept.
+fn data_dir() -> Result<PathBuf> {
+    Ok(match std::env::var_os("MULTIHARNESS_DATA") {
         Some(folder) => PathBuf::from(folder),
         None => directories::ProjectDirs::from("", "", "MultiHarness")
             .context("There is no home folder to keep history in")?
             .data_dir()
             .to_owned(),
-    };
-    Store::open(&folder.join("history.db"))
+    })
+}
+
+pub fn open_store() -> Result<Store> {
+    Store::open(&data_dir()?.join("history.db"))
+}
+
+const NO_GIT: &str = "This folder isn't a git repository, so stale checks are off.";
+
+/// The task of a turn the CLI started by itself.
+const FOLLOW_UP: &str = "Background follow-up";
+
+/// A question the window is asking before it acts.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Confirm {
+    FullAccess { run_plan: bool },
+    ForceApply,
+    Discard,
 }
 
 /// A CLI process kept for the next message, so it starts answering sooner.
@@ -45,6 +65,11 @@ struct Live {
     project: i64,
     mode: Approvals,
     model: Option<String>,
+    /// The folder the CLI runs in.
+    cwd: PathBuf,
+    /// Whether Full access was confirmed when it started.
+    confirmed: bool,
+    guard: SharedGuard,
     prompts: UnboundedSender<String>,
     cancel: Cancel,
     checkpoint: Option<String>,
@@ -57,6 +82,8 @@ pub struct Running {
     started_at: i64,
     task: String,
     model: String,
+    mode: Approvals,
+    guard: SharedGuard,
     checkpoint: Option<String>,
     /// Whether the CLI has been given the message.
     sent: bool,
@@ -160,6 +187,17 @@ pub struct App {
     live: Option<Live>,
     generation: u64,
     pub approval_mode: Approvals,
+    pub confirm: Option<Confirm>,
+    /// What to do instead, sent with a refusal.
+    pub feedback: Entity<TextareaState>,
+    /// Whether swarms work in a separate copy of the folder.
+    pub isolate_swarm: bool,
+    /// Chats in Full access, which is never saved. `None` is the new-chat screen.
+    full: HashSet<Option<i64>>,
+    /// Chats whose last run was a plan that finished.
+    planned: HashSet<i64>,
+    /// Per chat: the write that was stopped, and the task it belonged to.
+    stale: HashMap<i64, (Stale, String)>,
     /// `None` for the CLI's own default.
     pub model: Option<String>,
     /// The CLI the chat on screen uses.
@@ -206,6 +244,11 @@ impl App {
                 .submit_on_enter(true)
                 .placeholder("Describe a task, or type / for commands")
         });
+        let feedback = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 4)
+                .placeholder("Optional: tell the agent what to do instead")
+        });
         let enter = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
             // The command list follows what is typed.
@@ -241,6 +284,12 @@ impl App {
             live: None,
             generation: 0,
             approval_mode: Approvals::default(),
+            confirm: None,
+            feedback,
+            isolate_swarm: false,
+            full: HashSet::new(),
+            planned: HashSet::new(),
+            stale: HashMap::new(),
             model: None,
             agent: AgentKind::Claude,
             swarm: SwarmMode::Off,
@@ -265,9 +314,7 @@ impl App {
         };
         app.reload();
         app.project = app.projects.first().map(|project| project.id);
-        if let Ok(Some(name)) = app.store.setting("approvals") {
-            app.approval_mode = Approvals::from_name(&name).unwrap_or_default();
-        }
+        app.isolate_swarm = matches!(app.store.setting("isolate-swarm"), Ok(Some(v)) if v == "1");
         if let Ok(Some(id)) = app.store.setting("agent") {
             app.agent = AgentKind::from_id(&id).unwrap_or_default();
         }
@@ -467,6 +514,7 @@ impl App {
             self.error = None;
             self.current = None;
             self.blocks.clear();
+            self.reset_mode();
             self.switch_agent(kind);
             let saved = self.store.set_setting("agent", kind.id());
             self.report(saved);
@@ -477,6 +525,9 @@ impl App {
 
     pub fn choose_swarm(&mut self, mode: SwarmMode, cx: &mut Context<Self>) {
         self.menu = None;
+        if self.busy("Stop the run before changing the swarm.", cx) {
+            return;
+        }
         if let SwarmMode::Only(kind) = mode
             && installed(kind).is_none()
         {
@@ -517,6 +568,7 @@ impl App {
     pub fn new_chat(&mut self, project: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         self.current = None;
         self.blocks.clear();
+        self.reset_mode();
         self.panel = None;
         self.menu = None;
         // A made folder belongs to its own chat, so a new chat gets a new one.
@@ -532,6 +584,9 @@ impl App {
 
     /// Picks the folder for a new chat. `None` makes one when the chat starts.
     pub fn choose_project(&mut self, project: Option<i64>, cx: &mut Context<Self>) {
+        if self.current.is_some() {
+            self.reset_mode();
+        }
         self.current = None;
         self.blocks.clear();
         self.project = project;
@@ -548,13 +603,16 @@ impl App {
             Ok(blocks) => {
                 self.blocks = blocks;
                 self.current = Some(id);
+                self.confirm = None;
+                self.approval_mode = self.saved_mode(id);
                 self.project = self.chat().map(|chat| chat.project_id);
                 if let Some(kind) = self.chat().map(|chat| chat.agent) {
                     self.switch_agent(kind);
                 }
+                self.forget_missing_tree();
                 self.scroll.scroll_to_bottom();
                 if let Some((before, after)) = self.checkpoints(id)
-                    && let Some(folder) = self.project_of(self.project).map(|p| p.path.clone())
+                    && let Some(folder) = self.cwd()
                 {
                     self.read_changes(id, folder, before, after, cx);
                 }
@@ -615,18 +673,448 @@ impl App {
         .detach();
     }
 
-    pub fn cycle_approvals(&mut self, cx: &mut Context<Self>) {
-        let at = Approvals::ALL
-            .iter()
-            .position(|mode| *mode == self.approval_mode)
-            .unwrap_or_default();
-        self.approval_mode = Approvals::ALL[(at + 1) % Approvals::ALL.len()];
-        let saved = self
-            .store
-            .set_setting("approvals", self.approval_mode.name());
-        self.report(saved);
-        self.warm(cx);
+    /// A new chat asks first, and Full access has to be confirmed again.
+    fn reset_mode(&mut self) {
+        self.full.remove(&None);
+        self.confirm = None;
+        self.approval_mode = Approvals::AskFirst;
+    }
+
+    fn saved_mode(&self, chat: i64) -> Approvals {
+        if self.full.contains(&Some(chat)) {
+            return Approvals::FullAccess;
+        }
+        match Approvals::from_name(&self.setting(&format!("mode:{chat}"))) {
+            Some(Approvals::Plan) => Approvals::Plan,
+            _ => Approvals::AskFirst,
+        }
+    }
+
+    /// Sets the open chat's mode. Only a confirmed choice may pass Full access.
+    fn set_mode(&mut self, mode: Approvals) {
+        // A process still doing background work must not keep Full access.
+        if self.approval_mode == Approvals::FullAccess && mode != Approvals::FullAccess {
+            self.drop_live();
+        }
+        self.approval_mode = mode;
+        let mut saved = mode;
+        if mode == Approvals::FullAccess {
+            self.full.insert(self.current);
+            saved = Approvals::AskFirst;
+        } else {
+            self.full.remove(&self.current);
+        }
+        if let Some(chat) = self.current {
+            self.save_setting(&format!("mode:{chat}"), saved.name());
+        }
+    }
+
+    /// Whether a run is going, which also says so on screen.
+    fn busy(&mut self, error: &str, cx: &mut Context<Self>) -> bool {
+        if self.running.is_some() {
+            self.error = Some(error.to_owned());
+            cx.notify();
+        }
+        self.running.is_some()
+    }
+
+    pub fn choose_mode(&mut self, mode: Approvals, cx: &mut Context<Self>) {
+        if self.busy("Stop the run before changing the mode.", cx) {
+            return;
+        }
+        if mode == Approvals::FullAccess && self.approval_mode != mode {
+            self.confirm = Some(Confirm::FullAccess { run_plan: false });
+        } else {
+            self.set_mode(mode);
+            self.warm(cx);
+        }
         cx.notify();
+    }
+
+    pub fn confirm_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.confirm.take() {
+            Some(Confirm::FullAccess { run_plan }) => {
+                if !self.busy("Stop the run before changing the mode.", cx) {
+                    self.set_mode(Approvals::FullAccess);
+                    if run_plan {
+                        self.approve_plan(Approvals::FullAccess, window, cx);
+                    } else {
+                        self.warm(cx);
+                    }
+                }
+            }
+            Some(Confirm::ForceApply) => self.force(cx),
+            Some(Confirm::Discard) => self.discard(cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_no(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        cx.notify();
+    }
+
+    pub fn plan_ready(&self) -> bool {
+        self.current.is_some_and(|id| self.planned.contains(&id))
+    }
+
+    pub fn approve_plan(&mut self, mode: Approvals, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy("Stop the run before changing the mode.", cx) {
+            return;
+        }
+        if mode == Approvals::FullAccess && self.approval_mode != mode {
+            self.confirm = Some(Confirm::FullAccess { run_plan: true });
+        } else {
+            self.set_mode(mode);
+            self.carry_out(cx);
+        }
+        cx.notify();
+    }
+
+    /// Starts on the saved plan, taking in any edits the user made to it.
+    fn carry_out(&mut self, cx: &mut Context<Self>) {
+        let Some((id, folder)) = self.current.zip(self.cwd()) else {
+            return;
+        };
+        let key = format!("plan-base:{id}");
+        let base = self.setting(&key);
+        if !base.is_empty() {
+            let adopted = plan::adopt(&folder, &base, id);
+            let Some(base) = self.report(adopted) else {
+                return;
+            };
+            self.save_setting(&key, &base);
+        }
+        self.submit(
+            format!("The plan is approved. Read plans/multiharness-plan-{id}.md and carry it out."),
+            cx,
+        );
+    }
+
+    /// The open chat's saved plan, if there is one.
+    pub fn plan_file(&self) -> Option<PathBuf> {
+        let file = plan::path(&self.cwd()?, self.current?);
+        file.is_file().then_some(file)
+    }
+
+    pub fn open_plan(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.plan_file() {
+            cx.open_with_system(&file);
+        }
+    }
+
+    /// The saved plan's text, or the last reply if there is no file.
+    fn plan_text(&self) -> String {
+        self.plan_file()
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .unwrap_or_else(|| self.last_reply())
+    }
+
+    /// Saves a finished plan's reply and notes where it went.
+    fn save_plan(
+        &mut self,
+        chat: &Chat,
+        task: &str,
+        checkpoint: Option<&str>,
+        blocks: &mut Vec<Block>,
+    ) {
+        let start = blocks
+            .iter()
+            .rposition(|block| matches!(block, Block::User { .. }))
+            .map_or(0, |at| at + 1);
+        let reply: Vec<_> = blocks[start..]
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let reply = reply.join("\n\n");
+        let Some(folder) = self.chat_folder(chat) else {
+            return;
+        };
+        if reply.trim().is_empty() {
+            return;
+        }
+        let saved = plan::save(&folder, chat.id, task, &reply);
+        if self.report(saved).is_none() {
+            return;
+        }
+        if let Some(base) = checkpoint {
+            let adopted = plan::adopt(&folder, base, chat.id);
+            let Some(base) = self.report(adopted) else {
+                return;
+            };
+            self.save_setting(&format!("plan-base:{}", chat.id), &base);
+        } else {
+            self.save_setting(&format!("plan-base:{}", chat.id), "");
+        }
+        self.planned.insert(chat.id);
+        blocks.push(Block::Note {
+            text: format!("Plan saved to plans/multiharness-plan-{}.md", chat.id),
+            error: false,
+        });
+    }
+
+    pub fn stale_here(&self) -> Option<&Stale> {
+        self.current
+            .and_then(|id| self.stale.get(&id))
+            .map(|(stale, _)| stale)
+    }
+
+    pub fn dismiss_stale(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.current {
+            self.stale.remove(&id);
+        }
+        cx.notify();
+    }
+
+    /// Ends the run at once, so a recovery can start the next one.
+    fn stop_now(&mut self, cx: &mut Context<Self>) {
+        self.drop_live();
+        if self.running.is_some() {
+            self.finish(failure("Stopped to recover".into()), cx);
+        }
+    }
+
+    /// The open chat's stopped write: its ID, what changed and the task.
+    /// Recovering stops the run, so another chat's run is left alone.
+    fn recovery(&mut self, cx: &mut Context<Self>) -> Option<(i64, Stale, String)> {
+        let id = self.current?;
+        if self.running.as_ref().is_some_and(|run| run.chat != id) {
+            self.error = Some("Stop the run in the other chat first.".into());
+            cx.notify();
+            return None;
+        }
+        let (stale, task) = self.stale.get(&id)?;
+        Some((id, stale.clone(), task.clone()))
+    }
+
+    pub fn reanalyze(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, stale, task)) = self.recovery(cx) else {
+            return;
+        };
+        self.stop_now(cx);
+        self.save_setting(&format!("plan-base:{id}"), "");
+        self.set_mode(Approvals::Plan);
+        let files = changed(&stale);
+        self.submit(
+            format!(
+                "The files changed after your plan was made ({files}). Read them again and \
+                 give an updated step-by-step plan for the same task: {task}"
+            ),
+            cx,
+        );
+    }
+
+    pub fn force_apply(&mut self, cx: &mut Context<Self>) {
+        self.confirm = Some(Confirm::ForceApply);
+        cx.notify();
+    }
+
+    fn force(&mut self, cx: &mut Context<Self>) {
+        let Some((id, stale, task)) = self.recovery(cx) else {
+            return;
+        };
+        self.stop_now(cx);
+        self.save_setting(&format!("plan-base:{id}"), "");
+        if self.approval_mode == Approvals::Plan {
+            self.set_mode(Approvals::AskFirst);
+        }
+        let files = changed(&stale);
+        self.submit(
+            format!(
+                "The user chose to apply anyway, although these changed: {files}. \
+                 Read them again, then carry out: {task}"
+            ),
+            cx,
+        );
+    }
+
+    pub fn run_in_worktree(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, stale, task)) = self.recovery(cx) else {
+            return;
+        };
+        if self.worktree_here().is_some() {
+            self.error = Some("Apply or discard this chat's separate copy first.".into());
+            cx.notify();
+            return;
+        }
+        self.stop_now(cx);
+        let plan = self.plan_text();
+        if !self.enter_worktree(id, &stale.base) {
+            cx.notify();
+            return;
+        }
+        if self.approval_mode == Approvals::Plan {
+            self.set_mode(Approvals::AskFirst);
+        }
+        self.submit(format!("{task}\n\nThe plan agreed earlier:\n{plan}"), cx);
+    }
+
+    fn last_reply(&self) -> String {
+        self.blocks
+            .iter()
+            .rev()
+            .find_map(|block| match block {
+                Block::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The chat's separate copy and the commit it started from.
+    fn tree(&self, chat: i64) -> Option<(PathBuf, String)> {
+        let saved = self.setting(&format!("tree:{chat}"));
+        let (folder, base) = saved.split_once('\n')?;
+        Some((folder.into(), base.to_owned()))
+    }
+
+    /// The folder the open chat works in.
+    fn cwd(&self) -> Option<PathBuf> {
+        let tree = self.current.and_then(|id| self.tree(id));
+        tree.map(|(folder, _)| folder).or_else(|| self.folder())
+    }
+
+    pub fn worktree_here(&self) -> Option<PathBuf> {
+        self.tree(self.current?).map(|(folder, _)| folder)
+    }
+
+    /// A CLI session and its checkpoints belong to one folder, so moving the
+    /// open chat drops them.
+    fn move_chat(&mut self, chat: i64, tree: &str) {
+        self.drop_live();
+        self.save_setting(&format!("tree:{chat}"), tree);
+        self.save_setting(&format!("plan-base:{chat}"), "");
+        self.save_setting(&format!("checkpoint:{chat}"), "");
+        self.changes.remove(&chat);
+        if let Some(found) = self.chats.iter_mut().find(|c| c.id == chat) {
+            found.session_id = None;
+        }
+        self.save_open_chat();
+    }
+
+    /// Gives the open chat a separate copy of the files at `base`.
+    fn enter_worktree(&mut self, chat: i64, base: &str) -> bool {
+        let Some(project) = self.folder() else {
+            return false;
+        };
+        let made = data_dir().and_then(|data| {
+            let to = data
+                .join("worktrees")
+                .join(format!("chat-{chat}-{}", now()));
+            guard::add_worktree(&project, base, &to)?;
+            Ok(to)
+        });
+        let Some(to) = self.report(made) else {
+            return false;
+        };
+        self.move_chat(chat, &format!("{}\n{base}", to.display()));
+        true
+    }
+
+    /// Like `busy`, for work still going after its run.
+    fn in_background(&mut self, error: &str, cx: &mut Context<Self>) -> bool {
+        let working = self.background_work();
+        if working {
+            self.error = Some(error.to_owned());
+            cx.notify();
+        }
+        working
+    }
+
+    /// Brings the open chat home if its separate copy was deleted.
+    fn forget_missing_tree(&mut self) {
+        let gone = self.worktree_here().is_some_and(|tree| !tree.is_dir());
+        // A run going elsewhere keeps its process.
+        if let Some(chat) = self.current
+            && gone
+            && self.running.is_none()
+        {
+            self.move_chat(chat, "");
+            self.blocks.push(Block::Note {
+                text: "The separate copy is gone, so this chat is back in the project folder"
+                    .into(),
+                error: false,
+            });
+            self.save_open_chat();
+        }
+    }
+
+    pub fn apply_worktree(&mut self, cx: &mut Context<Self>) {
+        self.forget_missing_tree();
+        if self.busy("Wait for the run to finish before applying.", cx)
+            || self.in_background("Wait for the background work before applying.", cx)
+        {
+            return;
+        }
+        let Some(((tree, base), project)) =
+            self.current.and_then(|id| self.tree(id)).zip(self.folder())
+        else {
+            return;
+        };
+        match guard::apply_worktree(&tree, &base, &project) {
+            Ok(()) => {
+                self.leave_worktree(&project, &tree);
+                self.blocks.push(Block::Note {
+                    text: "Applied the separate copy's changes".into(),
+                    error: false,
+                });
+                self.save_open_chat();
+                self.warm(cx);
+            }
+            Err(error) => {
+                self.error = Some(format!(
+                    "Couldn't apply the changes; they are still in {}: {error:#}",
+                    tree.display()
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn leave_worktree(&mut self, project: &Path, tree: &Path) {
+        let Some(chat) = self.current else { return };
+        self.drop_live();
+        let removed = guard::remove_worktree(project, tree);
+        if self.report(removed).is_some() {
+            self.move_chat(chat, "");
+        }
+    }
+
+    pub fn discard_worktree(&mut self, cx: &mut Context<Self>) {
+        self.confirm = Some(Confirm::Discard);
+        cx.notify();
+    }
+
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self.forget_missing_tree();
+        if self.busy("Wait for the run to finish before discarding.", cx)
+            || self.in_background("Wait for the background work before discarding.", cx)
+        {
+            return;
+        }
+        if let Some((tree, project)) = self.worktree_here().zip(self.folder()) {
+            self.leave_worktree(&project, &tree);
+            self.warm(cx);
+        }
+    }
+
+    pub fn toggle_isolation(&mut self, cx: &mut Context<Self>) {
+        self.isolate_swarm = !self.isolate_swarm;
+        self.save_setting("isolate-swarm", if self.isolate_swarm { "1" } else { "" });
+        cx.notify();
+    }
+
+    /// A saved setting, or an empty string.
+    fn setting(&self, key: &str) -> String {
+        self.store.setting(key).ok().flatten().unwrap_or_default()
+    }
+
+    fn save_setting(&mut self, key: &str, value: &str) {
+        let saved = self.store.set_setting(key, value);
+        self.report(saved);
     }
 
     pub fn choose_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
@@ -702,6 +1190,8 @@ impl App {
                 && live.chat == self.current
                 && Some(live.project) == self.project
                 && live.mode == self.approval_mode
+                && live.confirmed == (self.approval_mode == Approvals::FullAccess)
+                && Some(&live.cwd) == self.cwd().as_ref()
                 && live.model == self.model
                 && live.agent == self.agent
         })
@@ -730,12 +1220,17 @@ impl App {
         if installed(self.agent).is_none() {
             return;
         }
+        let Some(cwd) = self.cwd() else { return };
+        let confirmed = self.approval_mode == Approvals::FullAccess;
+        let guard = SharedGuard::default();
         let request = RunRequest {
-            cwd: project.path,
+            cwd: cwd.clone(),
             prompt: String::new(),
             session_id: self.chat().and_then(|chat| chat.session_id.clone()),
             approvals: self.approval_mode,
             model: self.model.clone(),
+            full_access_confirmed: confirmed,
+            guard: guard.clone(),
         };
         let started = self.starter().and_then(|adapter| {
             let _inside = self.runtime.enter();
@@ -753,6 +1248,9 @@ impl App {
             project: project.id,
             mode: self.approval_mode,
             model: self.model.clone(),
+            cwd,
+            confirmed,
+            guard,
             prompts: run.prompts,
             cancel: run.cancel,
             checkpoint: None,
@@ -776,22 +1274,40 @@ impl App {
         if prompt.is_empty() || self.running.is_some() {
             return;
         }
+        if self.submit(prompt, cx) {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    /// Sends a message in the open chat. `false` if it couldn't be.
+    fn submit(&mut self, mut prompt: String, cx: &mut Context<Self>) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
         if installed(self.agent).is_none() {
             self.error = Some(missing(self.agent));
             cx.notify();
-            return;
+            return false;
         }
         self.error = None;
         self.menu = None;
+        self.confirm = None;
         if self.project_of(self.project).is_none() && !self.make_workspace(&prompt) {
             cx.notify();
-            return;
+            return false;
         }
         let Some(project) = self.project_of(self.project).cloned() else {
-            return;
+            return false;
         };
+        self.forget_missing_tree();
         let new = self.current.is_none();
-        if !self.live_fits() {
+        let isolate = self.isolate_swarm
+            && self.swarm != SwarmMode::Off
+            && self.approval_mode != Approvals::Plan
+            && self.worktree_here().is_none()
+            && git::repository(&project.path).is_some();
+        if !isolate && !self.live_fits() {
             self.start_live(cx);
         }
         let id = match self.current {
@@ -805,15 +1321,46 @@ impl App {
                     .take(60)
                     .collect();
                 let added = self.store.add_chat(project.id, self.agent, &title);
-                let Some(id) = self.report(added) else { return };
+                let Some(id) = self.report(added) else {
+                    return false;
+                };
                 self.blocks.clear();
                 self.current = Some(id);
                 self.reload();
+                // The new-chat screen's mode goes with the chat.
+                self.full.remove(&None);
+                self.set_mode(self.approval_mode);
                 id
             }
         };
+        let planned = self.planned.remove(&id);
+        self.stale.remove(&id);
+        let task = prompt.clone();
+        if isolate {
+            let had_plan = planned || !self.setting(&format!("plan-base:{id}")).is_empty();
+            let plan = self.plan_text();
+            let point = git::checkpoint(&project.path, &format!("chat-{id}"));
+            let Some(Some(base)) = self.report(point) else {
+                return false;
+            };
+            if !self.enter_worktree(id, &base) {
+                return false;
+            }
+            if had_plan {
+                prompt = format!("{prompt}\n\nThe plan agreed earlier:\n{plan}");
+            }
+            self.start_live(cx);
+        }
+        let Some(folder) = self.cwd() else {
+            return false;
+        };
+        let name = match self.approval_mode {
+            // Kept apart, so later checkpoints don't replace it.
+            Approvals::Plan => format!("chat-{id}-plan"),
+            _ => format!("chat-{id}"),
+        };
         let Some(live) = &mut self.live else {
-            return;
+            return false;
         };
         if new {
             live.chat = Some(id);
@@ -823,15 +1370,12 @@ impl App {
             text: prompt.clone(),
         });
         self.save_open_chat();
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
         self.scroll.scroll_to_bottom();
-        self.running = Some(self.turn(id, prompt.clone(), None, false));
+        self.running = Some(self.turn(id, task, None, false));
         cx.spawn(async move |this, cx| {
-            let folder = project.path;
             let checkpoint = cx
                 .background_executor()
-                .spawn(async move { git::checkpoint(&folder, &format!("chat-{id}")) })
+                .spawn(async move { git::checkpoint(&folder, &name) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.deliver(generation, prompt, checkpoint, cx)
@@ -839,10 +1383,14 @@ impl App {
         })
         .detach();
         cx.notify();
+        true
     }
 
     fn turn(&self, chat: i64, task: String, checkpoint: Option<String>, sent: bool) -> Running {
+        let live = self.live.as_ref();
         Running {
+            mode: live.map_or(self.approval_mode, |live| live.mode),
+            guard: live.map(|live| live.guard.clone()).unwrap_or_default(),
             chat,
             approvals: Vec::new(),
             started: Instant::now(),
@@ -871,6 +1419,38 @@ impl App {
         }
         match checkpoint.context("Couldn't take a git checkpoint") {
             Ok(commit) => {
+                let chat = running.chat;
+                let planned = match live.mode {
+                    Approvals::Plan => None,
+                    _ => self
+                        .store
+                        .setting(&format!("plan-base:{chat}"))
+                        .ok()
+                        .flatten()
+                        .filter(|base| !base.is_empty()),
+                };
+                let guard = match planned.as_ref().or(commit.as_ref()) {
+                    Some(base) => Guard::new(&live.cwd, base),
+                    None => Ok(None),
+                };
+                let guard = match guard.context("Couldn't set up the stale check") {
+                    Ok(guard) => guard,
+                    Err(error) => return self.finish(failure(format!("{error:#}")), cx),
+                };
+                let unchecked = guard.is_none() && live.mode != Approvals::Plan;
+                if let Ok(mut shared) = live.guard.lock() {
+                    *shared = guard;
+                }
+                let noted = self
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::Note { text, .. } if text == NO_GIT));
+                if unchecked && !noted && self.current == Some(chat) {
+                    self.blocks.push(Block::Note {
+                        text: NO_GIT.into(),
+                        error: false,
+                    });
+                }
                 running.checkpoint.clone_from(&commit);
                 running.sent = true;
                 live.checkpoint = commit;
@@ -931,7 +1511,7 @@ impl App {
                     | AgentEvent::Approval(_)
             )
         {
-            self.running = Some(self.turn(id, "Background follow-up".into(), checkpoint, true));
+            self.running = Some(self.turn(id, FOLLOW_UP.into(), checkpoint, true));
         }
         match event {
             AgentEvent::Approval(request) => {
@@ -949,6 +1529,11 @@ impl App {
             }
             AgentEvent::Finished(finished) => return self.finish(finished, cx),
             event => {
+                if let AgentEvent::Stale(stale) = &event {
+                    let task = self.running.as_ref().map(|r| r.task.clone());
+                    self.stale
+                        .insert(id, (stale.clone(), task.unwrap_or_default()));
+                }
                 // Another chat may be open; then the running one is kept on disk.
                 if self.current == Some(id) {
                     transcript::apply(&mut self.blocks, &event);
@@ -1007,6 +1592,15 @@ impl App {
             text: format!("Worked for {}", duration(elapsed)),
             error: false,
         });
+        // A follow-up must not write over the user's edits to the plan.
+        if running.mode == Approvals::Plan && finished.ok && running.task != FOLLOW_UP {
+            self.save_plan(
+                &chat,
+                &running.task,
+                running.checkpoint.as_deref(),
+                &mut blocks,
+            );
+        }
         let usage = finished.usage;
         let totals: Totals = usage.map_or(chat.totals, |used| chat.totals.plus(used));
         let saved = self
@@ -1028,15 +1622,36 @@ impl App {
         if self.current == Some(id) {
             self.blocks = blocks;
         }
+        let plan_base = format!("plan-base:{id}");
+        // A run that never got the message leaves the base as it was.
+        if running.sent
+            && running.mode != Approvals::Plan
+            && !self.stale.contains_key(&id)
+            && !self.setting(&plan_base).is_empty()
+        {
+            // A run cut short keeps checking, with its own edits taken in.
+            let base = match running.guard.lock() {
+                Ok(guard) if !finished.ok => guard.as_ref().map(|g| g.base().to_owned()),
+                _ => None,
+            };
+            self.save_setting(&plan_base, &base.unwrap_or_default());
+        }
         self.reload();
         self.scroll.scroll_to_bottom();
 
-        if let (Some(before), Some(project)) =
-            (running.checkpoint, self.project_of(Some(chat.project_id)))
-        {
-            self.record_changes(id, project.path.clone(), before, cx);
+        if let (Some(before), Some(folder)) = (running.checkpoint, self.chat_folder(&chat)) {
+            self.record_changes(id, folder, before, cx);
         }
         cx.notify();
+    }
+
+    /// A chat's separate copy, or its project's folder.
+    fn chat_folder(&self, chat: &Chat) -> Option<PathBuf> {
+        let tree = self.tree(chat.id).map(|(folder, _)| folder);
+        tree.or_else(|| {
+            self.project_of(Some(chat.project_id))
+                .map(|p| p.path.clone())
+        })
     }
 
     /// Checkpoints the finished run, then lists what it changed.
@@ -1054,6 +1669,11 @@ impl App {
                 .spawn(async move { git::checkpoint(&root, &format!("chat-{chat}-after")) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // The chat may have moved to or from a separate copy since.
+                let home = this.chats.iter().find(|c| c.id == chat);
+                if home.and_then(|c| this.chat_folder(c)).as_ref() != Some(&folder) {
+                    return;
+                }
                 if let Some(Some(after)) = this.report(after) {
                     let saved = this
                         .store
@@ -1105,10 +1725,7 @@ impl App {
         let Some((before, after)) = self.checkpoints(chat.id) else {
             return;
         };
-        let Some(folder) = self
-            .project_of(Some(chat.project_id))
-            .map(|p| p.path.clone())
-        else {
+        let Some(folder) = self.chat_folder(&chat) else {
             return;
         };
         cx.spawn(async move |this, cx| {
@@ -1144,12 +1761,20 @@ impl App {
         .detach();
     }
 
-    pub fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
+    /// Answers the request with this ID, and no other.
+    pub fn answer(&mut self, id: &str, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(running) = &mut self.running
-            && !running.approvals.is_empty()
+            && let Some(at) = running.approvals.iter().position(|a| a.id == id)
         {
-            let request = running.approvals.remove(0);
-            let _ = request.reply.send(allow);
+            let request = running.approvals.remove(at);
+            let answer = if allow {
+                Answer::Allow
+            } else {
+                Answer::Deny(self.feedback.read(cx).value().trim().to_owned())
+            };
+            let _ = request.reply.send(answer);
+            self.feedback
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -1168,6 +1793,16 @@ impl App {
             }
         }
         cx.notify();
+    }
+}
+
+/// The changed files by name, or the new commits when no file differs.
+fn changed(stale: &Stale) -> String {
+    let files: Vec<_> = stale.files.iter().map(|f| f.path.as_str()).collect();
+    if files.is_empty() {
+        stale.commits.join(", ")
+    } else {
+        files.join(", ")
     }
 }
 

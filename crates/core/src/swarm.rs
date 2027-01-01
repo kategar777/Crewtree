@@ -125,7 +125,7 @@ async fn once(
             }
             // A hidden run never gets permission.
             AgentEvent::Approval(ask) if show.is_none() => {
-                let _ = ask.reply.send(false);
+                let _ = ask.reply.send(crate::agent::Answer::Deny(String::new()));
             }
             event => {
                 if let Some(show) = show {
@@ -303,6 +303,7 @@ mod tests {
                 session_id: None,
                 approvals: Approvals::AskFirst,
                 model: None,
+                ..RunRequest::default()
             })
             .unwrap();
         let (mut started, mut finished, mut replies) = (0, 0, Vec::new());
