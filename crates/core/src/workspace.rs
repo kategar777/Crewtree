@@ -1,10 +1,11 @@
 //! A folder made for a chat that was started without one.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use chrono::Local;
+
+use crate::git;
 
 /// Makes `base/<date>/<words of the task>`, as a git repository so Undo works.
 pub fn create(base: &Path, task: &str) -> Result<PathBuf> {
@@ -20,12 +21,8 @@ pub fn create(base: &Path, task: &str) -> Result<PathBuf> {
         copy += 1;
         folder = day.join(format!("{name}-{copy}"));
     }
-    let mut git = Command::new("git");
-    git.args(["init", "-q"]).arg(&folder);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut git, 0x0800_0000);
     // Without git the folder still works; there is just no Undo.
-    let _ = git.status();
+    let _ = git::git(&folder, &["init", "-q"], None);
     Ok(folder)
 }
 

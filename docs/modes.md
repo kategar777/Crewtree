@@ -24,6 +24,10 @@ Pick **Plan**, **Limited** or **Full** by the message box. The mode can't change
 | Codex | See below. | See below. |
 | Antigravity | Switched to a mode called `plan`, told to only read, and any permission request is refused. | Switched to a mode that asks, if the session lists its modes. MultiHarness answers what it asks. |
 
+**Claude Code project files.** In Plan, Limited and swarm planner and worker runs, Claude Code gets `--setting-sources user`. A repository's `.claude` settings, hooks, `.mcp.json` servers and project slash commands don't load, and project skills and agents likely don't either. MultiHarness reads the project's `CLAUDE.md` files and their imports itself, from inside the project only, and passes them in. Full access still loads project settings, so **use it only on repositories you trust**.
+
+**Git.** MultiHarness's own git calls ignore the fsmonitor, hooks, textconv and filters set in a repository's config (a filter you also set globally keeps your version). This needs git 2.26 or newer.
+
 **Codex** settings (`thread_params` in `rpc.rs`):
 
 - **Plan:** approval policy `never` and a read-only permissions profile of MultiHarness's own. Your MCP servers, plugins, apps, hooks, `notify` and web search are off. Nothing is sent if Codex doesn't report a read-only sandbox.
@@ -104,6 +108,7 @@ MULTIHARNESS_TEST_CLAUDE="$(command -v claude)" cargo test --workspace
 - Codex and Antigravity enforcement, including the stale check, depends on them asking. It was not tested against the real CLIs. Antigravity's auto-approval could skip the question.
 - In Limited access, your own Codex `allow` rules still run commands without asking and outside the sandbox.
 - Uncommitted edits inside a git submodule never count as stale.
-- In Claude Code Limited and Full access, project hooks still run without approval.
+- In Claude Code Full access, project settings load, and project hooks run without approval.
+- The git protections don't cover lazy fetches in partial clones or filters in nested submodules.
 - If MultiHarness's hook fails, your allow rules for MCP or unlisted tools still apply.
 - Managed Claude Code policies could disable the hook.

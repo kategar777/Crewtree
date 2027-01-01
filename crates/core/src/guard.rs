@@ -173,11 +173,11 @@ pub fn add_worktree(folder: &Path, commit: &str, to: &Path) -> Result<PathBuf> {
     let root = git::repository(folder).context("This folder is not a git repository")?;
     let prefix = git::line(git::git(folder, &["rev-parse", "--show-prefix"], None)?);
     let path = to.to_str().context("The folder's name isn't valid text")?;
-    git::git(
-        &root,
-        &["worktree", "add", "--detach", "-q", path, commit],
-        None,
-    )?;
+    let add = ["worktree", "add", "--no-checkout", "--detach", "-q"];
+    git::git(&root, &[add.as_slice(), &[path, commit]].concat(), None)?;
+    // Checked out from inside, so that the settings read for the copy are the
+    // ones git applies to it.
+    git::git(to, &["reset", "--hard", "-q"], None)?;
     let mut inside = to.to_owned();
     inside.extend(prefix.split('/').filter(|part| !part.is_empty()));
     // A folder with nothing to record isn't in the commit.

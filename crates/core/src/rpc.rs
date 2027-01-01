@@ -500,6 +500,8 @@ struct Item {
     effect: Effect,
     subject: String,
     detail: String,
+    /// A command's working folder; empty for anything else.
+    folder: String,
 }
 
 fn capped(text: &str) -> String {
@@ -520,6 +522,7 @@ fn codex_item(item: &Value, cwd: &Path) -> Option<Item> {
                 effect: Effect::Command,
                 detail: capped(&command),
                 subject: command,
+                folder: text(&item["cwd"]),
             })
         }
         "fileChange" => {
@@ -543,6 +546,7 @@ fn codex_item(item: &Value, cwd: &Path) -> Option<Item> {
                     Effect::Files(paths)
                 },
                 subject: names.join(", "),
+                folder: String::new(),
                 detail: capped(&detail.join("\n")),
             })
         }
@@ -552,6 +556,7 @@ fn codex_item(item: &Value, cwd: &Path) -> Option<Item> {
                 effect: Effect::Outside,
                 detail: capped(&item["arguments"].to_string()),
                 subject,
+                folder: String::new(),
             })
         }
         _ => None,
@@ -687,6 +692,40 @@ fn acp_call(tool: &Value, cwd: &Path) -> Call {
     }
 }
 
+/// Everything besides the command or diff that changes what a yes allows.
+/// It goes first so that a long command can't cut it off.
+fn context(params: &Value, folder: &str) -> String {
+    let network = &params["networkApprovalContext"];
+    let network = match network["host"].as_str() {
+        Some(host) => format!("{host} ({})", text(&network["protocol"])),
+        None => String::new(),
+    };
+    let more = &params["additionalPermissions"];
+    let more = if more.is_null() {
+        String::new()
+    } else {
+        more.to_string()
+    };
+    [
+        ("Working folder", named(&[&text(&params["cwd"]), folder])),
+        ("Network access to", network),
+        ("Extra permissions", more),
+        ("Environment", text(&params["environmentId"])),
+        (
+            "Kind",
+            Some(text(&params["kind"]))
+                .filter(|k| k != "command")
+                .unwrap_or_default(),
+        ),
+        ("Write access to", text(&params["grantRoot"])),
+        ("Reason", text(&params["reason"])),
+    ]
+    .iter()
+    .filter(|(_, value)| !value.trim().is_empty())
+    .map(|(label, value)| format!("{label}: {value}\n"))
+    .collect()
+}
+
 /// The call a permission request is about; `None` for any other request.
 fn permission(
     method: &str,
@@ -714,16 +753,12 @@ fn permission(
     let item = items.get(&id);
     let command = params["command"].as_str().unwrap_or_default();
     let known = item.map_or("", |item| item.subject.as_str());
-    let subject = named(&[known, command, &format!("{what} {id}")]);
+    // What is asked about can be one part of the item's command.
+    let subject = named(&[command, known, &format!("{what} {id}")]);
     let known = item.map_or("", |item| item.detail.as_str());
-    let mut detail = named(&[known, command, &subject]);
-    // Why Codex asks, and where it wants to write, go first so that a long
-    // diff can't cut them off.
-    for (key, label) in [("grantRoot", "Write access to"), ("reason", "Reason")] {
-        if let Some(value) = params[key].as_str().filter(|v| !v.trim().is_empty()) {
-            detail = format!("{label}: {value}\n{detail}");
-        }
-    }
+    let body = named(&[command, known, &subject]);
+    let folder = item.map_or("", |item| item.folder.as_str());
+    let detail = context(params, folder) + &body;
     Some(Call {
         id,
         verb: verb.to_owned(),
@@ -1033,6 +1068,31 @@ mod tests {
         assert_eq!(refusal(&asked).unwrap()["id"], 3);
         assert!(refusal(&json!({"id": 3, "result": {}})).is_none());
         assert!(refusal(&json!({"method": "x"})).is_none());
+    }
+
+    #[test]
+    fn a_command_approval_shows_where_and_what_it_opens() {
+        let item = json!({"type": "commandExecution", "command": "a && b", "cwd": "/item"});
+        let item = codex_item(&item, Path::new("/work")).unwrap();
+        let items = HashMap::from([("1".to_owned(), item)]);
+        let method = "item/commandExecution/requestApproval";
+        let ask = |params| {
+            let calls = HashMap::new();
+            permission(method, &params, Path::new("/work"), &items, &calls).unwrap()
+        };
+        let call = ask(json!({"itemId": "1", "command": "b", "cwd": "/else",
+            "networkApprovalContext": {"host": "a.example", "protocol": "https"},
+            "additionalPermissions": {"network": {"enabled": true}}}));
+        assert_eq!(call.subject, "b");
+        for line in [
+            "Working folder: /else\n",
+            "Network access to: a.example (https)\n",
+            "Extra permissions: {",
+        ] {
+            assert!(call.detail.contains(line), "{}", call.detail);
+        }
+        let call = ask(json!({"itemId": "1"}));
+        assert_eq!(call.detail, "Working folder: /item\na && b");
     }
 
     #[test]

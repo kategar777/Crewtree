@@ -1,6 +1,8 @@
 //! Claude Code, run headless with `claude -p`.
 
-use std::io::Write as _;
+use std::collections::HashSet;
+use std::fmt::{Display, Write as _};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -101,10 +103,20 @@ async fn drive(
     let gate = Gate::new(&request);
     let mode = request.mode();
     let read_only = matches!(mode, Approvals::Plan | Approvals::AlwaysDeny);
+    command.args(["--permission-mode", "manual"]);
+    let mut prompt = gate::instructions(mode).to_owned();
+    // A repository's settings can run commands (`apiKeyHelper`), send the
+    // user's token elsewhere (`env`) and start MCP servers, all before anything
+    // is asked. Only Full access takes them; CLAUDE.md is then added by hand.
+    if mode != Approvals::FullAccess {
+        command.args(["--setting-sources", "user"]);
+        prompt.push_str(&memory(&request.cwd));
+    }
+    // A file, because a command line can't hold much.
+    let prompt = private_file(&prompt)?;
     command
-        .args(["--permission-mode", "manual"])
-        .arg("--append-system-prompt")
-        .arg(gate::instructions(mode));
+        .arg("--append-system-prompt-file")
+        .arg(prompt.path());
     // All live until the run ends. The configuration holds the token, so the
     // files are private to this user and it is never on a command line.
     let mut _hooked = None;
@@ -430,8 +442,64 @@ fn relative(path: &str, cwd: &Path) -> String {
         .map_or_else(|_| path.to_owned(), |rest| rest.display().to_string())
 }
 
+const MAX_MEMORY: u64 = 100_000;
+
+/// The project's CLAUDE.md files and what they `@` import, read here because the
+/// CLI skips them along with the project's settings. Only text is taken, and
+/// only from files inside the project.
+fn memory(cwd: &Path) -> String {
+    let Ok(cwd) = cwd.canonicalize() else {
+        return String::new();
+    };
+    let root = cwd
+        .ancestors()
+        .find(|folder| folder.join(".git").exists())
+        .unwrap_or(&cwd);
+    let mut wanted: Vec<PathBuf> = cwd
+        .ancestors()
+        .take_while(|folder| folder.starts_with(root))
+        .flat_map(|folder| {
+            ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].map(|name| folder.join(name))
+        })
+        .collect();
+    // The outermost folder's come first, as in the CLI.
+    wanted.reverse();
+    let (mut text, mut read, mut next) = (String::new(), HashSet::new(), 0);
+    let mut left = MAX_MEMORY;
+    while let Some(path) = wanted.get(next) {
+        next += 1;
+        // Resolving links first keeps them from leading out of the project.
+        let Ok(path) = path.canonicalize() else {
+            continue;
+        };
+        if !path.starts_with(root) || !path.is_file() || !read.insert(path.clone()) {
+            continue;
+        }
+        let mut content = String::new();
+        let file = std::fs::File::open(&path);
+        if file
+            .and_then(|file| file.take(left).read_to_string(&mut content))
+            .is_err()
+        {
+            continue;
+        }
+        left -= content.len() as u64;
+        let folder = path.parent().unwrap_or(root);
+        let imports = content
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix('@'));
+        wanted.extend(imports.map(|import| folder.join(import)));
+        let _ = write!(
+            text,
+            "\n\nProject instructions from {}:\n{content}",
+            path.display()
+        );
+    }
+    text
+}
+
 /// A temporary file only this user can read.
-fn private_file(content: &Value) -> Result<NamedTempFile> {
+fn private_file(content: &impl Display) -> Result<NamedTempFile> {
     let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
     write!(file, "{content}")?;
     file.flush()?;
@@ -546,22 +614,39 @@ fn detail(tool: &str, input: &Value) -> String {
     };
     let change =
         |edit: &Value| marked("-", &edit["old_string"]) + &marked("+", &edit["new_string"]);
+    let every = |edit: &Value| {
+        match edit["replace_all"] == true {
+            true => "\nReplaces EVERY occurrence (replace_all)",
+            false => "",
+        }
+        .to_owned()
+    };
     let mut text = match tool {
-        "Bash" | "PowerShell" => match input["description"].as_str() {
-            Some(description) => format!("{}\n{description}", field(&input["command"])),
-            None => field(&input["command"]),
-        },
-        "Edit" => field(&input["file_path"]) + &change(input),
+        "Bash" | "PowerShell" => {
+            let mut text = String::new();
+            // First, so that a long command can't push it out of sight.
+            if input["dangerouslyDisableSandbox"] == true {
+                text.push_str("WARNING: dangerouslyDisableSandbox, runs outside the sandbox\n");
+            }
+            text.push_str(&field(&input["command"]));
+            if let Some(description) = input["description"].as_str() {
+                let _ = write!(text, "\n\nAgent's description: {description}");
+            }
+            text
+        }
+        "Edit" => field(&input["file_path"]) + &every(input) + &change(input),
         "MultiEdit" => {
             let edits = input["edits"].as_array().into_iter().flatten();
-            field(&input["file_path"]) + &edits.map(change).collect::<String>()
+            let edits = edits.map(|edit| every(edit) + &change(edit));
+            field(&input["file_path"]) + &edits.collect::<String>()
         }
         "Write" => field(&input["file_path"]) + &marked("+", &input["content"]),
         _ => format!("{input:#}"),
     };
     if let Some((end, _)) = text.char_indices().nth(MAX_DETAIL - 1) {
+        let hidden = text[end..].chars().count();
         text.truncate(end);
-        text.push('…');
+        let _ = write!(text, "…\n[{hidden} more characters not shown]");
     }
     text
 }
@@ -653,7 +738,12 @@ mod tests {
     #[test]
     fn the_detail_shows_exact_parameters() {
         let bash = json!({ "command": "ls -a", "description": "List" });
-        assert_eq!(detail("Bash", &bash), "ls -a\nList");
+        assert_eq!(detail("Bash", &bash), "ls -a\n\nAgent's description: List");
+        let unsandboxed = json!({ "command": "ls", "dangerouslyDisableSandbox": true });
+        assert!(detail("Bash", &unsandboxed).starts_with("WARNING: dangerouslyDisableSandbox"));
+        let all = json!({ "file_path": "/p/a", "old_string": "x", "new_string": "y",
+            "replace_all": true });
+        assert!(detail("Edit", &all).contains("EVERY occurrence"));
         let edit = json!({ "file_path": "/p/a", "old_string": "x\ny", "new_string": "z" });
         assert_eq!(detail("Edit", &edit), "/p/a\n- x\n- y\n+ z");
         let multi = json!({ "file_path": "/p/a", "edits": [
@@ -663,7 +753,28 @@ mod tests {
         assert_eq!(detail("Write", &write), "/p/a\n+ x\n+ y");
         assert!(detail("Other", &json!({ "k": 1 })).contains("\"k\": 1"));
         let long = json!({ "command": "é".repeat(MAX_DETAIL + 5) });
-        assert_eq!(detail("Bash", &long).chars().count(), MAX_DETAIL);
+        let cut = detail("Bash", &long);
+        assert!(
+            cut.ends_with("…\n[6 more characters not shown]"),
+            "{}",
+            &cut[cut.len() - 40..]
+        );
+    }
+
+    #[test]
+    fn memory_follows_imports_only_inside_the_project() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "hunter2").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let import = format!("@more.md @{}", secret.display());
+        std::fs::write(project.path().join("CLAUDE.md"), import).unwrap();
+        std::fs::write(project.path().join("more.md"), "kumquat @CLAUDE.md").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, project.path().join("CLAUDE.local.md")).unwrap();
+        let text = memory(project.path());
+        assert_eq!(text.matches("kumquat").count(), 1);
+        assert!(!text.contains("hunter2"));
     }
 
     #[test]
