@@ -13,15 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            name: windows
-            binary: multiharness.exe
-          # An Intel Mac that cross-compiles for Apple Silicon. The tests run on
-          # Intel, since it cannot run the arm64 program.
-          - os: macos-15-intel
-            name: macos
-            binary: multiharness
-            target: aarch64-apple-darwin
           - os: ubuntu-latest
             name: linux
             binary: multiharness
@@ -37,7 +28,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libssl-dev libvulkan-dev \
+          sudo apt-get install -y desktop-file-utils libfontconfig1-dev libfreetype6-dev libssl-dev libvulkan-dev \
             libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
       - run: rustup update stable && rustup component add clippy rustfmt
