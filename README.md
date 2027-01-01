@@ -1,5 +1,9 @@
 # Crewtree
 
+![Crewtree, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/Crewtree/app/docs/media/crewtree.gif)
+
+[Watch the video with sound (MP4)](https://github.com/kategar777/Crewtree/blob/app/docs/media/crewtree.mp4)
+
 A lightweight Windows desktop app for running coding tasks on Claude Code, Codex or Antigravity from one window. It is written in Rust.
 
 Crewtree starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
