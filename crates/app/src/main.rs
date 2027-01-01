@@ -33,9 +33,20 @@ fn main() -> anyhow::Result<()> {
                 }
             })
             .detach();
+            // Small laptop screens get a window that fits inside them.
+            let screen = cx
+                .primary_display()
+                .map_or(size(px(1440.), px(900.)), |display| display.bounds().size);
+            let window = size(
+                px(1280.).min(screen.width * 0.92),
+                px(820.).min(screen.height * 0.88),
+            );
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
-                window_min_size: Some(size(px(760.), px(520.))),
+                window_bounds: Some(WindowBounds::centered(None, window, cx)),
+                window_min_size: Some(size(
+                    px(640.).min(window.width),
+                    px(420.).min(window.height),
+                )),
                 app_id: Some("crewtree".into()),
                 ..TitleBar::window_options()
             };

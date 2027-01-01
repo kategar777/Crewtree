@@ -2,7 +2,7 @@ name: Build
 on:
   push:
     branches: [main, app, "ui/**"]
-    paths: ["Cargo.*", "crates/**", "tools/**", ".github/workflows/build.yml"]
+    paths: ["Cargo.*", "crates/**", "tools/**", "packaging/**", ".github/workflows/build.yml"]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -16,12 +16,9 @@ jobs:
           - os: windows-latest
             name: windows
             binary: crewtree.exe
-          # An Intel Mac that cross-compiles for Apple Silicon. The tests run on
-          # Intel, since it cannot run the arm64 program.
-          - os: macos-15-intel
+          - os: macos-15
             name: macos
             binary: crewtree
-            target: aarch64-apple-darwin
           - os: ubuntu-latest
             name: linux
             binary: crewtree
@@ -53,17 +50,19 @@ jobs:
           claude=$(command -v claude)
           if [ "$RUNNER_OS" = Windows ]; then claude=$(cygpath -w "$claude.cmd"); fi
           CREWTREE_TEST_CLAUDE="$claude" cargo test --workspace
-      - name: Build
+      - run: cargo build --release -p crewtree
+      - name: Package
         run: |
-          target="${{ matrix.target }}"
-          [ -z "$target" ] || rustup target add "$target"
-          cargo build --release -p crewtree ${target:+--target "$target"}
-      - name: Pack
-        # A tar keeps the program's run permission through the download.
-        if: runner.os != 'Windows'
-        run: tar -C target/${{ matrix.target }}/release -czf crewtree-${{ matrix.name }}.tar.gz ${{ matrix.binary }}
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            Windows) cp target/release/crewtree.exe dist/crewtree-windows.exe ;;
+            macOS) bash packaging/macos.sh ;;
+            Linux)
+              bash packaging/linux.sh
+              sudo apt-get install -y ./dist/crewtree-linux-amd64.deb ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
           name: crewtree-${{ matrix.name }}
-          path: ${{ runner.os == 'Windows' && 'target/release/crewtree.exe' || format('crewtree-{0}.tar.gz', matrix.name) }}
+          path: dist/*
           if-no-files-found: error

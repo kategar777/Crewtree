@@ -29,6 +29,10 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     if let Some(dirs) = directories::BaseDirs::new() {
         folders.push(dirs.home_dir().join(".local").join("bin"));
     }
+    // Apps opened from the desktop don't get the shell's PATH.
+    if cfg!(unix) {
+        folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
     find_in(&folders, name)
 }
 

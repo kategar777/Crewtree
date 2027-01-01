@@ -101,6 +101,9 @@ pub struct App {
     pub expanded: HashSet<String>,
     pub menu: Option<Menu>,
     pub sidebar: bool,
+    /// Column widths that suit the window's current size.
+    pub sidebar_width: f32,
+    pub panel_width: f32,
     pub panel: Option<Panel>,
     /// Per chat: the files the last run changed.
     pub changes: HashMap<i64, Vec<Change>>,
@@ -165,6 +168,8 @@ impl App {
             expanded: HashSet::new(),
             menu: None,
             sidebar: true,
+            sidebar_width: 272.,
+            panel_width: 440.,
             panel: None,
             changes: HashMap::new(),
             error: None,

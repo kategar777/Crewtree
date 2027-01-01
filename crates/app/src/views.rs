@@ -52,6 +52,8 @@ fn clickable(
         .gap_2()
         .rounded(px(8.))
         .cursor_pointer()
+        // Dims while held, so a press is felt before anything happens.
+        .active(|style| style.opacity(0.65))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             cx.stop_propagation();
             click(this, window, cx);
@@ -81,7 +83,12 @@ fn age(then: i64) -> String {
 }
 
 impl Render for App {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(window.viewport_size().width);
+        self.sidebar_width = (width * 0.22).clamp(200., 272.);
+        self.panel_width = (width * 0.36).clamp(280., 440.);
+        // On a narrow window an open panel takes the sidebar's place.
+        let show_sidebar = self.sidebar && (width >= 1000. || self.panel.is_none());
         let toggle = button("toggle-sidebar", cx, |this, _, cx| {
             this.sidebar = !this.sidebar;
             cx.notify();
@@ -117,8 +124,8 @@ impl Render for App {
                     .flex()
                     .child(anim::slide(
                         "sidebar",
-                        self.sidebar,
-                        272.,
+                        show_sidebar,
+                        self.sidebar_width,
                         self.sidebar_view(cx),
                     ))
                     .child(
@@ -128,7 +135,7 @@ impl Render for App {
                             .flex()
                             .m_2()
                             .mt_0()
-                            .when(!self.sidebar, |panel| panel.ml_2())
+                            .when(!show_sidebar, |panel| panel.ml_2())
                             .rounded(px(14.))
                             .border_1()
                             .border_color(color::line())
@@ -139,13 +146,13 @@ impl Render for App {
                                 Panel::Changes => row.child(anim::slide(
                                     "changes",
                                     true,
-                                    440.,
+                                    self.panel_width,
                                     self.changes_view(cx),
                                 )),
                                 Panel::Activity => row.child(anim::slide(
                                     "activity",
                                     true,
-                                    440.,
+                                    self.panel_width,
                                     self.activity_view(cx),
                                 )),
                             }),
@@ -166,6 +173,7 @@ impl App {
             .gap_px();
         let (made, opened): (Vec<_>, Vec<_>) =
             self.projects.iter().partition(|p| is_workspace(&p.path));
+        let mut place = 0;
         for project in opened {
             let id = project.id;
             list = list.child(
@@ -187,7 +195,9 @@ impl App {
                     ),
             );
             for chat in self.chats.iter().filter(|chat| chat.project_id == id) {
-                list = list.child(self.chat_row(chat, cx));
+                let row = self.chat_row(chat, cx);
+                list = list.child(anim::cascade(format!("row-{}", chat.id), place, row));
+                place += 1;
             }
         }
         // Chats in made folders are listed by day. They are already newest first.
@@ -210,7 +220,9 @@ impl App {
                         .child(heading),
                 );
             }
-            list = list.child(self.chat_row(chat, cx));
+            let row = self.chat_row(chat, cx);
+            list = list.child(anim::cascade(format!("made-{}", chat.id), place, row));
+            place += 1;
         }
         if self.projects.is_empty() {
             list = list.child(
@@ -222,7 +234,7 @@ impl App {
             );
         }
         div()
-            .w(px(272.))
+            .w(px(self.sidebar_width))
             .flex_none()
             .min_h_0()
             .flex()
@@ -326,14 +338,15 @@ impl App {
             };
             return view
                 .justify_center()
-                .child(
+                .child(anim::appear(
+                    format!("heading-{heading}"),
                     column()
                         .pb_6()
                         .text_center()
                         .text_size(px(28.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(heading),
-                )
+                        .child(heading.clone()),
+                ))
                 .children(error)
                 .child(column().child(self.composer(cx)))
                 .into_any_element();
@@ -723,7 +736,7 @@ impl App {
                     .child("Commands and subagents show here as Claude runs them."),
             );
         }
-        side_panel("Activity", cx).child(body)
+        side_panel("Activity", self.panel_width, cx).child(body)
     }
 
     fn task_view(&self, task: &Task, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1260,7 +1273,7 @@ impl App {
                 )
             }
         }
-        side_panel("Changes", cx).child(body)
+        side_panel("Changes", self.panel_width, cx).child(body)
     }
 }
 
@@ -1324,9 +1337,9 @@ fn details(id: String, text: String) -> impl IntoElement {
 }
 
 /// The column on the right, with its title and close button.
-fn side_panel(title: &'static str, cx: &mut Context<App>) -> Div {
+fn side_panel(title: &'static str, width: f32, cx: &mut Context<App>) -> Div {
     div()
-        .w(px(440.))
+        .w(px(width))
         .flex_none()
         .min_h_0()
         .flex()

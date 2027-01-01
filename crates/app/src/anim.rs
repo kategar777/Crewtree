@@ -32,6 +32,23 @@ pub fn appear(key: impl Into<String>, child: impl IntoElement) -> impl IntoEleme
         })
 }
 
+/// Like `appear`, but each later `place` in a list starts a little after.
+pub fn cascade(key: impl Into<String>, place: usize, child: impl IntoElement) -> impl IntoElement {
+    let wait = 30. * place.min(12) as f32;
+    let total = wait + 260.;
+    let ease = ease_out_quint();
+    let animation = Animation::new(Duration::from_millis(total as u64))
+        .with_easing(move |t| ease(((t * total - wait) / 260.).clamp(0., 1.)));
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .child(child)
+        .with_animation(id(key), animation, |el, t| {
+            el.opacity(t).pl(px(12. * (1. - t)))
+        })
+}
+
 /// A column that slides to `width` when `open`, and away when not.
 pub fn slide(
     key: &str,

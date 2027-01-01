@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Crewtree
+Comment=A window for Claude Code
+Exec=crewtree
+Icon=crewtree
+Terminal=false
+Categories=Development;
