@@ -1,16 +1,16 @@
-//! Drives the real Claude Code CLI. Point `CREWTREE_TEST_CLAUDE` at it and
+//! Drives the real Claude Code CLI. Point `MULTIHARNESS_TEST_CLAUDE` at it and
 //! run `tools/fake-anthropic.py`, so that no account or network is used.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crewtree_core::agent::{
+use multiharness_core::agent::{
     Adapter, AgentEvent, Approvals, Finished, Run, RunRequest, StepKind, Totals,
 };
-use crewtree_core::claude::Claude;
+use multiharness_core::claude::Claude;
 
 fn adapter(home: &Path) -> Option<Claude> {
-    let program = PathBuf::from(std::env::var_os("CREWTREE_TEST_CLAUDE")?);
+    let program = PathBuf::from(std::env::var_os("MULTIHARNESS_TEST_CLAUDE")?);
     let env = [
         ("HOME", home.to_str()?),
         ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8399"),
@@ -82,7 +82,7 @@ async fn approvals_resume_and_usage() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let Some(claude) = adapter(home.path()) else {
-        eprintln!("skipped: CREWTREE_TEST_CLAUDE is not set");
+        eprintln!("skipped: MULTIHARNESS_TEST_CLAUDE is not set");
         return;
     };
     let made = project.path().join("made-by-agent.txt");

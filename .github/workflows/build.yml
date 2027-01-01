@@ -15,16 +15,16 @@ jobs:
         include:
           - os: windows-latest
             name: windows
-            binary: crewtree.exe
+            binary: multiharness.exe
           # An Intel Mac that cross-compiles for Apple Silicon. The tests run on
           # Intel, since it cannot run the arm64 program.
           - os: macos-15-intel
             name: macos
-            binary: crewtree
+            binary: multiharness
             target: aarch64-apple-darwin
           - os: ubuntu-latest
             name: linux
-            binary: crewtree
+            binary: multiharness
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -52,24 +52,24 @@ jobs:
           "$python" tools/fake-anthropic.py > fake-api.log 2>&1 &
           claude=$(command -v claude)
           if [ "$RUNNER_OS" = Windows ]; then claude=$(cygpath -w "$claude.cmd"); fi
-          CREWTREE_TEST_CLAUDE="$claude" cargo test --workspace
+          MULTIHARNESS_TEST_CLAUDE="$claude" cargo test --workspace
       - name: Build
         run: |
           target="${{ matrix.target }}"
           [ -z "$target" ] || rustup target add "$target"
-          cargo build --release -p crewtree ${target:+--target "$target"}
+          cargo build --release -p multiharness ${target:+--target "$target"}
       - name: Package
         run: |
           mkdir -p dist
           case "$RUNNER_OS" in
-            Windows) cp target/release/crewtree.exe dist/crewtree-windows.exe ;;
+            Windows) cp target/release/multiharness.exe dist/multiharness-windows.exe ;;
             macOS) TARGET="${{ matrix.target }}" bash packaging/macos.sh ;;
             Linux)
               bash packaging/linux.sh
-              sudo apt-get install -y ./dist/crewtree-linux-amd64.deb ;;
+              sudo apt-get install -y ./dist/multiharness-linux-amd64.deb ;;
           esac
       - uses: actions/upload-artifact@v4
         with:
-          name: crewtree-${{ matrix.name }}
+          name: multiharness-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error

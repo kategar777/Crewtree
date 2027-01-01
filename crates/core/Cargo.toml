@@ -1,6 +1,6 @@
 [package]
-name = "crewtree-core"
-description = "Runs agent CLIs and stores chats for Crewtree"
+name = "multiharness-core"
+description = "Runs agent CLIs and stores chats for MultiHarness"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

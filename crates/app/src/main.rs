@@ -11,8 +11,8 @@ use gpui_kit::*;
 
 fn main() -> anyhow::Result<()> {
     // Claude Code starts us again like this to ask for permission.
-    if std::env::args().nth(1).as_deref() == Some(crewtree_core::approval::HELPER_FLAG) {
-        return crewtree_core::approval::run_helper();
+    if std::env::args().nth(1).as_deref() == Some(multiharness_core::approval::HELPER_FLAG) {
+        return multiharness_core::approval::run_helper();
     }
     let runtime = tokio::runtime::Runtime::new()?;
     let handle = runtime.handle().clone();
@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
                     px(640.).min(window.width),
                     px(420.).min(window.height),
                 )),
-                app_id: Some("crewtree".into()),
+                app_id: Some("multiharness".into()),
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {

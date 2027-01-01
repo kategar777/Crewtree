@@ -1,7 +1,7 @@
 //! Brings a CLI's permission prompts into the window.
 //!
-//! Claude Code asks an MCP tool for permission. Crewtree starts itself a
-//! second time as that tool (`crewtree --approval-helper`). The helper passes
+//! Claude Code asks an MCP tool for permission. MultiHarness starts itself a
+//! second time as that tool (`multiharness --approval-helper`). The helper passes
 //! each question to the window over a loopback connection that needs a
 //! one-time token, and answers "no" if the window can't be reached.
 
@@ -19,10 +19,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub const HELPER_FLAG: &str = "--approval-helper";
-pub const SERVER: &str = "crewtree";
+pub const SERVER: &str = "multiharness";
 pub const TOOL: &str = "approve";
-const ADDRESS: &str = "CREWTREE_APPROVAL_ADDRESS";
-const TOKEN: &str = "CREWTREE_APPROVAL_TOKEN";
+const ADDRESS: &str = "MULTIHARNESS_APPROVAL_ADDRESS";
+const TOKEN: &str = "MULTIHARNESS_APPROVAL_TOKEN";
 const MAX_QUESTION: u64 = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -174,7 +174,7 @@ fn serve(input: impl BufRead, output: impl Write + Send + 'static, ask: Arc<Ask>
             }}),
             "tools/list" => json!({ "result": { "tools": [{
                 "name": TOOL,
-                "description": "Asks the person at the Crewtree window to approve a tool call.",
+                "description": "Asks the person at the MultiHarness window to approve a tool call.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "tool_name": { "type": "string" }, "input": { "type": "object" } },
@@ -202,7 +202,7 @@ fn decide(arguments: &Value, ask: &Ask) -> Value {
         Ok(false) => json!({ "behavior": "deny", "message": "The user said no to this." }),
         Err(_) => json!({
             "behavior": "deny",
-            "message": "Crewtree's window could not be reached to ask.",
+            "message": "MultiHarness's window could not be reached to ask.",
         }),
     }
 }

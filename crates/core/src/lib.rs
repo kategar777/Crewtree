@@ -1,4 +1,4 @@
-//! Everything Crewtree does apart from drawing: running agent CLIs, asking
+//! Everything MultiHarness does apart from drawing: running agent CLIs, asking
 //! for approvals, git checkpoints and the chat history.
 
 pub mod activity;

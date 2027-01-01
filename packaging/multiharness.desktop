@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Crewtree
+Name=MultiHarness
 Comment=A window for Claude Code
-Exec=crewtree
-Icon=crewtree
+Exec=multiharness
+Icon=multiharness
 Terminal=false
 Categories=Development;

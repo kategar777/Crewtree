@@ -1,9 +1,5 @@
 //! Drawing the window.
 
-use crewtree_core::activity::Task;
-use crewtree_core::agent::StepKind;
-use crewtree_core::store::{Chat, now};
-use crewtree_core::transcript::Block;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::text::TextView;
@@ -12,6 +8,10 @@ use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, SharedString, Stateful,
     Window, div, px, svg,
 };
+use multiharness_core::activity::Task;
+use multiharness_core::agent::StepKind;
+use multiharness_core::store::{Chat, now};
+use multiharness_core::transcript::Block;
 
 use crate::anim;
 use chrono::{DateTime, Local};
@@ -23,7 +23,7 @@ type Click = Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>;
 
 fn icon(name: &str, size: f32, tint: Hsla) -> impl IntoElement + use<> {
     svg()
-        .path(SharedString::from(format!("crewtree/{name}.svg")))
+        .path(SharedString::from(format!("multiharness/{name}.svg")))
         .size(px(size))
         .flex_none()
         .text_color(tint)
@@ -114,7 +114,7 @@ impl Render for App {
                             .items_center()
                             .gap_3()
                             .child(toggle)
-                            .child(div().font_weight(FontWeight::MEDIUM).child("Crewtree")),
+                            .child(div().font_weight(FontWeight::MEDIUM).child("MultiHarness")),
                     ),
             )
             .child(
@@ -626,7 +626,7 @@ impl App {
                             Box::new(|this, _, cx| this.choose_project(None, cx)),
                         )
                         .child(icon("plus", 14., color::soft()))
-                        .child("New folder in Crewtree")
+                        .child("New folder in MultiHarness")
                         .into_any_element(),
                     );
                     let opened = self.projects.iter().filter(|p| !is_workspace(&p.path));

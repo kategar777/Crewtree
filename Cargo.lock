@@ -1129,35 +1129,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crewtree"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "chrono",
- "crewtree-core",
- "directories",
- "gpui-kit",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "crewtree-core"
-version = "1.0.1"
-dependencies = [
- "anyhow",
- "chrono",
- "directories",
- "process-wrap",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4179,6 +4150,35 @@ checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "multiharness"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "directories",
+ "gpui-kit",
+ "multiharness-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "multiharness-core"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "directories",
+ "process-wrap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

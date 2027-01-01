@@ -84,7 +84,7 @@ pub fn breathing(key: impl Into<String>, tint: Hsla) -> impl IntoElement {
 
 pub fn spinner(key: impl Into<String>, size: f32, tint: Hsla) -> impl IntoElement {
     svg()
-        .path("crewtree/circle-notch.svg")
+        .path("multiharness/circle-notch.svg")
         .size(px(size))
         .flex_none()
         .text_color(tint)

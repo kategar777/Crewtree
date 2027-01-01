@@ -1,12 +1,12 @@
-# Crewtree
+# MultiHarness
 
-![Crewtree, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/Crewtree/app/docs/media/crewtree.gif)
+![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/Crewtree/app/docs/media/multiharness.gif)
 
-[Watch the video with sound (MP4)](https://github.com/kategar777/Crewtree/blob/app/docs/media/crewtree.mp4)
+[Watch the video with sound (MP4)](https://github.com/kategar777/Crewtree/blob/app/docs/media/multiharness.mp4)
 
-A lightweight Windows desktop app for running coding tasks on Claude Code, Codex or Antigravity from one window. It is written in Rust.
+A lightweight desktop app for Windows, macOS and Linux that runs coding tasks on Claude Code, Codex and Antigravity from one window. It is written in Rust. Claude Code works today; Codex and Antigravity are being added.
 
-Crewtree starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
+MultiHarness starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
 
 ## Status
 
@@ -20,7 +20,7 @@ Needs Rust 1.89 or newer, Git, and Claude Code signed in.
 cargo run --release
 ```
 
-GitHub Actions lints, tests and builds Crewtree for Windows, macOS and Linux, and keeps each build as a download on the run.
+GitHub Actions lints, tests and builds MultiHarness for Windows, macOS and Linux, and keeps each build as a download on the run.
 
 Linux needs the packages listed in [.github/workflows/build.yml](.github/workflows/build.yml).
 

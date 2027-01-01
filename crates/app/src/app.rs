@@ -5,35 +5,29 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use crewtree_core::activity::{self, Task};
-use crewtree_core::agent::{
-    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model,
-    RunRequest, SlashCommand, Totals,
-};
-use crewtree_core::claude::Claude;
-use crewtree_core::git::{self, Change};
-use crewtree_core::process;
-use crewtree_core::store::{Chat, Project, RunRecord, Store, now};
-use crewtree_core::transcript::{self, Block};
-use crewtree_core::workspace;
 use gpui_kit::App as App_;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
+use multiharness_core::activity::{self, Task};
+use multiharness_core::agent::{
+    Adapter, AgentEvent, AgentKind, ApprovalRequest, Approvals, Cancel, Finished, Model,
+    RunRequest, SlashCommand, Totals,
+};
+use multiharness_core::claude::Claude;
+use multiharness_core::git::{self, Change};
+use multiharness_core::process;
+use multiharness_core::store::{Chat, Project, RunRecord, Store, now};
+use multiharness_core::transcript::{self, Block};
+use multiharness_core::workspace;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub fn open_store() -> Result<Store> {
-    let folder = match std::env::var_os("CREWTREE_DATA") {
+    let folder = match std::env::var_os("MULTIHARNESS_DATA") {
         Some(folder) => PathBuf::from(folder),
-        None => {
-            let data = |name| {
-                directories::ProjectDirs::from("", "", name).map(|d| d.data_dir().to_owned())
-            };
-            let new = data("Crewtree").context("There is no home folder to keep history in")?;
-            // History from before the rename stays where it is.
-            data("Switchyard")
-                .filter(|old| !new.join("history.db").exists() && old.join("history.db").exists())
-                .unwrap_or(new)
-        }
+        None => directories::ProjectDirs::from("", "", "MultiHarness")
+            .context("There is no home folder to keep history in")?
+            .data_dir()
+            .to_owned(),
     };
     Store::open(&folder.join("history.db"))
 }
@@ -948,20 +942,12 @@ fn terminal(folder: &Path) -> std::process::Command {
 
 /// Where folders are made for chats started without one.
 fn workspaces() -> Option<PathBuf> {
-    directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Crewtree"))
+    directories::UserDirs::new().map(|dirs| dirs.home_dir().join("MultiHarness"))
 }
 
-/// Whether Crewtree made this folder. Earlier builds used Documents.
+/// Whether the app made this folder.
 pub fn is_workspace(folder: &Path) -> bool {
-    let earlier = directories::UserDirs::new().and_then(|dirs| {
-        dirs.document_dir()
-            .map(|d| d.join("Claude").join("Switchyard"))
-    });
-    let renamed = directories::UserDirs::new().map(|dirs| dirs.home_dir().join("Switchyard"));
-    [workspaces(), renamed, earlier]
-        .into_iter()
-        .flatten()
-        .any(|base| folder.starts_with(base))
+    workspaces().is_some_and(|base| folder.starts_with(base))
 }
 
 fn failure(error: String) -> Finished {
