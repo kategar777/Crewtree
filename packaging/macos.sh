@@ -6,7 +6,8 @@ stage=target/dmg
 app="$stage/Crewtree.app"
 rm -rf "$stage" target/crewtree.iconset
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" target/crewtree.iconset dist
-cp target/release/crewtree "$app/Contents/MacOS/crewtree"
+cp "target/${TARGET:+$TARGET/}release/crewtree" "$app/Contents/MacOS/crewtree"
+lipo -info "$app/Contents/MacOS/crewtree"
 for size in 16 32 128 256 512; do
   sips -z $size $size packaging/crewtree.png --out target/crewtree.iconset/icon_${size}x${size}.png >/dev/null
 done
