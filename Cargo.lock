@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "agent_project_workflow"
+name = "dibs"
 version = "0.1.0"

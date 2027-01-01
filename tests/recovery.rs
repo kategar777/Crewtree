@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output};
 
 fn workflow(repo: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+    Command::new(env!("CARGO_BIN_EXE_dibs"))
         .current_dir(repo)
         .args(args)
         .output()

@@ -27,7 +27,7 @@ fn successful(output: Output) -> Vec<u8> {
 }
 
 fn remote(repo: &Path, forced_agent: &str, command: &[&str], upload: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dibs"))
         .args(["serve", repo.to_str().unwrap(), forced_agent])
         .env("SSH_ORIGINAL_COMMAND", "agent-project-workflow-protocol-v1")
         .stdin(Stdio::piped())
@@ -63,7 +63,7 @@ fn forced_command_binds_identity_and_coordinates_separate_clients() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "initial"]);
     successful(
-        Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+        Command::new(env!("CARGO_BIN_EXE_dibs"))
             .current_dir(&repo)
             .arg("init")
             .output()

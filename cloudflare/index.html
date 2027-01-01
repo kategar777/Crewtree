@@ -17,12 +17,12 @@ code{font-family:ui-monospace,Consolas,monospace}.mark{font-weight:700;color:#91
 <p>Give each agent a Git worktree, claim files before editing, and coordinate through a shared inbox.</p>
 <h2>PowerShell quick start</h2>
 <p>From a Git checkout with a commit, run this with WSL configured. The WSL distribution needs Git, curl, and Rust 1.89 or newer.</p>
-<pre><code>irm https://apm.dgps.dev/quick-start.ps1 | iex</code></pre>
+<pre><code>irm https://raw.githubusercontent.com/kategar777/MultiHarness/main/quickstart/quick-start.ps1 | iex</code></pre>
 <p><a href="/quick-start.ps1">Download PowerShell script</a> · <a href="/install.sh">View Linux installer</a></p>
 <h2>Add MultiHarness to another repository</h2>
 <pre><code>cd /path/to/your/repo
-apm attach atlas
-apm attach nova</code></pre>
-<p><code>attach</code> initializes APM and prints the agent’s worktree path. The CLI runs in Linux or WSL. This site serves the installer.</p>
+dibs attach atlas
+dibs attach nova</code></pre>
+<p><code>attach</code> initializes Dibs and prints the agent’s worktree path. The CLI runs in Linux or WSL. This site serves the installer.</p>
 </main>
 </html>

@@ -13,10 +13,10 @@ param(
     }
     $installer = $installer.Trim()
     try {
-        wsl.exe -- curl -fsS https://apm.dgps.dev/install.sh -o $installer
-        if ($LASTEXITCODE -ne 0) { throw 'Could not download the APM installer.' }
+        wsl.exe -- curl -fsS https://raw.githubusercontent.com/kategar777/MultiHarness/main/quickstart/install.sh -o $installer
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download the Dibs installer.' }
         wsl.exe -- bash $installer $Name
-        if ($LASTEXITCODE -ne 0) { throw 'APM quick start failed in WSL.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Dibs quick start failed in WSL.' }
     } finally {
         wsl.exe -- rm -f -- $installer
     }

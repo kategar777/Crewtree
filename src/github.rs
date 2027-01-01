@@ -11,7 +11,9 @@ use super::{
     project_path, require_branch, require_clean,
 };
 
-const STATE_REF: &str = "refs/heads/apm-state";
+const STATE_REF: &str = "refs/heads/dibs-state";
+/// The branch's name before the tool was renamed.
+const OLD_STATE_REF: &str = "refs/heads/apm-state";
 const STATE_CACHE: &str = "refs/apm/github/state";
 const BASE_CACHE: &str = "refs/apm/github/base";
 const HELP: &str = "GitHub mode (uses Git remote origin)
@@ -60,6 +62,22 @@ fn fetch(source: &str, destination: &str) -> Outcome<String> {
     oid(&["rev-parse", "--verify", destination])
 }
 
+/// Copies claims and messages made under the old name to the new branch.
+fn adopt_old_state() -> Outcome<()> {
+    let absent = |name| git(&["ls-remote", "--refs", "origin", name]).map(|found| found.is_empty());
+    if !absent(STATE_REF)? || absent(OLD_STATE_REF)? {
+        return Ok(());
+    }
+    let head = fetch(OLD_STATE_REF, STATE_CACHE)?;
+    let copy = format!("{head}:{STATE_REF}");
+    let pushed = git(&["push", &format!("--force-with-lease={STATE_REF}:"), "origin", &copy]);
+    // Another agent may have copied it first.
+    if absent(STATE_REF)? {
+        pushed?;
+    }
+    Ok(())
+}
+
 struct State {
     head: Option<String>,
     entries: BTreeMap<String, String>,
@@ -67,19 +85,20 @@ struct State {
 
 impl State {
     fn fetch() -> Outcome<Self> {
+        adopt_old_state()?;
         let head = fetch(STATE_REF, STATE_CACHE)?;
         let records = git(&["ls-tree", "-z", &head])?;
         let mut entries = BTreeMap::new();
         for record in records.split_terminator('\0') {
-            let (metadata, name) = record.split_once('\t').ok_or("Invalid APM state tree.")?;
-            let id = metadata.strip_prefix("100644 blob ").ok_or("Invalid APM state entry.")?;
+            let (metadata, name) = record.split_once('\t').ok_or("Invalid Dibs state tree.")?;
+            let id = metadata.strip_prefix("100644 blob ").ok_or("Invalid Dibs state entry.")?;
             entries.insert(name.to_owned(), id.to_owned());
         }
         Ok(Self { head: Some(head), entries })
     }
 
     fn get(&self, name: &str) -> Outcome<String> {
-        let id = self.entries.get(name).ok_or("Missing APM state record.")?;
+        let id = self.entries.get(name).ok_or("Missing Dibs state record.")?;
         git(&["cat-file", "blob", id])
     }
 
@@ -118,7 +137,7 @@ impl State {
         let reference = format!("refs/heads/{}", line(&branch));
         git(&["check-ref-format", &reference])?;
         if reference == STATE_REF {
-            return Err("The APM state branch cannot be the project branch.".into());
+            return Err("The Dibs state branch cannot be the project branch.".into());
         }
         Ok(reference)
     }
@@ -139,24 +158,25 @@ impl State {
 fn initialize(branch: &str) -> Outcome<()> {
     let base = format!("refs/heads/{branch}");
     git(&["check-ref-format", &base])?;
+    adopt_old_state()?;
     if base == STATE_REF {
-        return Err("Choose a project branch other than apm-state.".into());
+        return Err("Choose a project branch other than dibs-state.".into());
     }
     if !git(&["ls-remote", "--refs", "origin", STATE_REF])?.is_empty() {
         let state = State::fetch()?;
         if state.base()? != base {
-            return Err(format!("APM already uses {}.", state.base()?));
+            return Err(format!("Dibs already uses {}.", state.base()?));
         }
-        println!("APM state is active on origin/apm-state.");
+        println!("Dibs state is active on origin/dibs-state.");
         return Ok(());
     }
     fetch(&base, BASE_CACHE)?;
     let mut state = State { head: None, entries: BTreeMap::new() };
     state.set("branch.txt".into(), &format!("{branch}\n"))?;
-    state.set("README.md".into(), "# APM shared state\n\nThis branch is managed by APM. Each claim record contains an owner and one project-relative path. Each message is stored as its own record. All repository readers can read the branch and its history.\n")?;
-    let next = state.commit("Initialize shared APM state")?;
+    state.set("README.md".into(), "# Dibs shared state\n\nThis branch is managed by Dibs. Each claim record contains an owner and one project-relative path. Each message is stored as its own record. All repository readers can read the branch and its history.\n")?;
+    let next = state.commit("Initialize shared Dibs state")?;
     state.push(&next, None)?;
-    println!("Initialized origin/apm-state.");
+    println!("Initialized origin/dibs-state.");
     Ok(())
 }
 
@@ -234,7 +254,7 @@ fn update(args: &[&str]) -> Outcome<()> {
                 let id = state.entries.keys().filter_map(|name| message_id(name)).max().unwrap_or(0)
                     .checked_add(1).ok_or("Message IDs exhausted.")?;
                 state.set(format!("message-{id:020}.txt"), &format!("{agent}\n{recipient}\n{body}"))?;
-                ("Send APM message", id.to_string())
+                ("Send Dibs message", id.to_string())
             }
             _ => return Err(HELP.into()),
         };
@@ -257,7 +277,7 @@ fn update(args: &[&str]) -> Outcome<()> {
             }
         }
     }
-    Err("APM state changed repeatedly. Retry the command.".into())
+    Err("Dibs state changed repeatedly. Retry the command.".into())
 }
 
 fn inbox(common_dir: &str, agent: &str, mut options: &[&str]) -> Outcome<()> {
@@ -342,7 +362,7 @@ fn workspace(command: &str, agent: &str, common_dir: &str) -> Outcome<()> {
         return Ok(());
     }
     if common != published {
-        return Err(format!("The project branch moved. Run apm github sync {agent} before pushing."));
+        return Err(format!("The project branch moved. Run dibs github sync {agent} before pushing."));
     }
     let changed = git(&["diff", "--name-only", "--no-renames", "-z", &published, &head, "--"])?;
     for file in changed.split_terminator('\0') {

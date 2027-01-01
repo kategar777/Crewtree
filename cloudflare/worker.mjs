@@ -3,7 +3,7 @@ export default {
         if (!['GET', 'HEAD'].includes(request.method)) {
             return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
         }
-        const asset = assets[new URL(request.url).pathname];
+        const asset = assets[new URL(request.url).pathname.replace(/^\/dibs(?=\/|$)/, '') || '/'];
         if (!asset) return new Response('Not found', { status: 404 });
         const headers = {
             'Content-Type': asset.type,

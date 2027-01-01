@@ -157,7 +157,7 @@ fn serve(repository: &str, agent: &str) -> Outcome<()> {
     agent_name(agent)?;
     if let Some(command) = env::var_os("SSH_ORIGINAL_COMMAND") {
         if command != SSH_COMMAND {
-            return Err("Use agent_project_workflow remote to access this SSH account.".into());
+            return Err("Use dibs remote to access this SSH account.".into());
         }
     }
     if !Path::new(repository).is_absolute() {

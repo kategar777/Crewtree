@@ -27,7 +27,7 @@ impl Project {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+        Command::new(env!("CARGO_BIN_EXE_dibs"))
             .current_dir(&self.0)
             .args(args)
             .output()

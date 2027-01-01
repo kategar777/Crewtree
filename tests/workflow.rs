@@ -4,7 +4,7 @@ use std::process::{self, Command, Output};
 use std::thread;
 
 fn workflow(repo: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+    Command::new(env!("CARGO_BIN_EXE_dibs"))
         .current_dir(repo)
         .args(args)
         .output()
@@ -121,7 +121,7 @@ fn waiting_inbox_returns_only_new_visible_messages() {
     }
     assert_eq!(success(workflow(repo, &["send", "atlas", "Earlier update"])).trim(), "1");
 
-    let mut waiting = Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+    let mut waiting = Command::new(env!("CARGO_BIN_EXE_dibs"))
         .current_dir(repo)
         .args(["inbox", "nova", "--wait", "--after", "1", "--timeout", "5"])
         .stdout(Stdio::piped())
@@ -182,7 +182,7 @@ fn publishing_does_not_block_other_agents_claims_or_chat() {
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let publishing = Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+    let publishing = Command::new(env!("CARGO_BIN_EXE_dibs"))
         .current_dir(repo)
         .args(["publish", "atlas"])
         .stdout(Stdio::piped())

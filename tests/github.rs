@@ -21,8 +21,8 @@ fn ok(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn apm(repo: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agent_project_workflow"))
+fn dibs(repo: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dibs"))
         .current_dir(repo)
         .arg("github")
         .args(args)
@@ -31,7 +31,7 @@ fn apm(repo: &Path, args: &[&str]) -> Output {
 }
 
 fn configure(repo: &Path) {
-    git(repo, &["config", "user.name", "APM Git test"]);
+    git(repo, &["config", "user.name", "Dibs Git test"]);
     git(repo, &["config", "user.email", "test@example.invalid"]);
 }
 
@@ -52,15 +52,15 @@ fn separate_clones_share_claims_messages_and_publish_atomically() {
     git(&alice, &["push", "origin", "main"]);
     git(&fixture.0, &["clone", "-q", origin_path, "bob"]);
     configure(&bob);
-    ok(apm(&alice, &["init", "main"]));
-    let a = ok(apm(&alice, &["attach", "alice"]));
-    let b = ok(apm(&bob, &["attach", "bob"]));
+    ok(dibs(&alice, &["init", "main"]));
+    let a = ok(dibs(&alice, &["attach", "alice"]));
+    let b = ok(dibs(&bob, &["attach", "bob"]));
     let a = Path::new(a.trim_end());
     let b = Path::new(b.trim_end());
 
     let (one, two) = thread::scope(|s| {
-        let one = s.spawn(|| apm(a, &["claim", "alice", "app.txt"]));
-        let two = s.spawn(|| apm(b, &["claim", "bob", "app.txt"]));
+        let one = s.spawn(|| dibs(a, &["claim", "alice", "app.txt"]));
+        let two = s.spawn(|| dibs(b, &["claim", "bob", "app.txt"]));
         (one.join().unwrap(), two.join().unwrap())
     });
     assert_ne!(one.status.success(), two.status.success());
@@ -69,38 +69,46 @@ fn separate_clones_share_claims_messages_and_publish_atomically() {
     } else {
         ("bob", b, "alice", a)
     };
-    assert!(ok(apm(other, &["claims"])).contains(owner));
+    assert!(ok(dibs(other, &["claims"])).contains(owner));
     let initial = git(&origin, &["rev-parse", "main"]);
     fs::write(other.join("app.txt"), "unclaimed").unwrap();
     git(other, &["add", "app.txt"]);
     git(other, &["commit", "-qm", "unclaimed edit"]);
-    assert!(!apm(other, &["publish", recipient]).status.success());
+    assert!(!dibs(other, &["publish", recipient]).status.success());
     assert_eq!(git(&origin, &["rev-parse", "main"]), initial);
     git(other, &["reset", "--hard", "HEAD^"]);
 
-    ok(apm(winner, &["send", owner, "Ready\nfor review", "--to", recipient]));
-    let inbox = ok(apm(other, &["inbox", recipient, "--after", "0", "--limit", "1"]));
+    ok(dibs(winner, &["send", owner, "Ready\nfor review", "--to", recipient]));
+    let inbox = ok(dibs(other, &["inbox", recipient, "--after", "0", "--limit", "1"]));
     assert!(inbox.contains("Ready\\nfor review"));
-    assert!(ok(apm(other, &["inbox", recipient, "--after", "1"])).is_empty());
+    assert!(ok(dibs(other, &["inbox", recipient, "--after", "1"])).is_empty());
 
     fs::write(winner.join("app.txt"), "published").unwrap();
     git(winner, &["add", "app.txt"]);
     git(winner, &["commit", "-qm", "claimed edit"]);
-    assert!(!apm(winner, &["release", owner, "app.txt"]).status.success());
+    assert!(!dibs(winner, &["release", owner, "app.txt"]).status.success());
 
     // Deliberately disable atomic push on a test remote. Neither branch may advance.
-    let state = git(&origin, &["rev-parse", "apm-state"]);
+    let state = git(&origin, &["rev-parse", "dibs-state"]);
     git(&origin, &["config", "receive.advertiseAtomic", "false"]);
-    assert!(!apm(winner, &["publish", owner]).status.success());
+    assert!(!dibs(winner, &["publish", owner]).status.success());
     assert_eq!(git(&origin, &["rev-parse", "main"]), initial);
-    assert_eq!(git(&origin, &["rev-parse", "apm-state"]), state);
+    assert_eq!(git(&origin, &["rev-parse", "dibs-state"]), state);
     git(&origin, &["config", "receive.advertiseAtomic", "true"]);
 
-    ok(apm(winner, &["publish", owner]));
-    ok(apm(winner, &["release", owner, "app.txt"]));
-    ok(apm(other, &["sync", recipient]));
+    ok(dibs(winner, &["publish", owner]));
+    ok(dibs(winner, &["release", owner, "app.txt"]));
+    ok(dibs(other, &["sync", recipient]));
     assert_eq!(fs::read_to_string(other.join("app.txt")).unwrap(), "published");
     assert_eq!(git(&origin, &["show", "main:app.txt"]), "published");
-    assert!(git(&origin, &["ls-tree", "--name-only", "apm-state"]).contains("message-"));
-    assert!(ok(apm(other, &["claims"])).is_empty());
+    assert!(git(&origin, &["ls-tree", "--name-only", "dibs-state"]).contains("message-"));
+    assert!(ok(dibs(other, &["claims"])).is_empty());
+
+    // A project from before the rename only has the old branch.
+    git(&origin, &["branch", "-m", "dibs-state", "apm-state"]);
+    ok(dibs(other, &["claims"]));
+    assert_eq!(
+        git(&origin, &["rev-parse", "dibs-state"]),
+        git(&origin, &["rev-parse", "apm-state"])
+    );
 }

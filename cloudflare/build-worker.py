@@ -19,9 +19,9 @@ assets = {
         "filename": "quick-start.ps1",
         "body": (root / "quickstart/quick-start.ps1").read_text(),
     },
-    "/apm-source.tar.gz": {
+    "/dibs-source.tar.gz": {
         "type": "application/gzip",
-        "filename": "apm-source.tar.gz",
+        "filename": "dibs-source.tar.gz",
         "base64": True,
         "body": base64.b64encode(archive.getvalue()).decode("ascii"),
     },

@@ -18,20 +18,23 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-origin=${APM_DOWNLOAD_ORIGIN:-https://apm.dgps.dev}
-curl -fsS "${origin%/}/apm-source.tar.gz" -o "$work/source.tar.gz"
-tar -xzf "$work/source.tar.gz" -C "$work"
+# The latest source from GitHub, so running this again updates dibs.
+source=${DIBS_SOURCE_URL:-https://github.com/kategar777/MultiHarness/archive/refs/heads/main.tar.gz}
+curl -fsSL "$source" -o "$work/source.tar.gz"
+tar -xzf "$work/source.tar.gz" -C "$work" --strip-components=1
 cargo build --release --locked --offline --manifest-path "$work/Cargo.toml" --target-dir "$work/target" >&2
 
-bin_dir=${APM_BIN_DIR:-"$HOME/.local/bin"}
+bin_dir=${DIBS_BIN_DIR:-"$HOME/.local/bin"}
 mkdir -p -- "$bin_dir"
-destination=$(mktemp "$bin_dir/.apm.XXXXXX")
+destination=$(mktemp "$bin_dir/.dibs.XXXXXX")
 trap 'rm -rf -- "$work"; rm -f -- "$destination"' EXIT
-install -m 0755 "$work/target/release/agent_project_workflow" "$destination"
-mv -fT -- "$destination" "$bin_dir/apm"
-printf 'Installed %s\n' "$bin_dir/apm" >&2
+install -m 0755 "$work/target/release/dibs" "$destination"
+mv -fT -- "$destination" "$bin_dir/dibs"
+# Instructions written before the rename still say apm.
+ln -sfn dibs "$bin_dir/apm"
+printf 'Installed %s\n' "$bin_dir/dibs" >&2
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
-    *) printf 'Add %s to PATH to run apm by name.\n' "$bin_dir" >&2 ;;
+    *) printf 'Add %s to PATH to run dibs by name.\n' "$bin_dir" >&2 ;;
 esac
-"$bin_dir/apm" attach "$@"
+"$bin_dir/dibs" attach "$@"
