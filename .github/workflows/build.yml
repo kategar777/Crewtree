@@ -41,6 +41,9 @@ jobs:
             libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
       - run: rustup update stable && rustup component add clippy rustfmt
+      # Keeps compiled dependencies between runs. It goes after the toolchain
+      # step, because the cache is keyed on the compiler version.
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The CLI tests drive the real Claude Code against a stand-in API, so they
