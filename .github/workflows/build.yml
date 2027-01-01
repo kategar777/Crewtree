@@ -13,8 +13,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: windows-latest
+            name: windows
+            binary: crewtree.exe
           - os: macos-15
             name: macos
+            binary: crewtree
+          - os: ubuntu-latest
+            name: linux
             binary: crewtree
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
