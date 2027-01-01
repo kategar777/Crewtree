@@ -15,8 +15,9 @@ use multiharness_core::transcript::Block;
 
 use crate::anim;
 use chrono::{DateTime, Local};
+use multiharness_core::agent::AgentKind;
 
-use crate::app::{App, Menu, Panel, duration, is_workspace};
+use crate::app::{App, Menu, Panel, SwarmMode, duration, installed, is_workspace};
 use crate::palette as color;
 
 type Click = Box<dyn Fn(&mut App, &mut Window, &mut Context<App>)>;
@@ -114,7 +115,23 @@ impl Render for App {
                             .items_center()
                             .gap_3()
                             .child(toggle)
-                            .child(div().font_weight(FontWeight::MEDIUM).child("MultiHarness")),
+                            .child(div().font_weight(FontWeight::MEDIUM).child("MultiHarness"))
+                            .when_some(self.update.as_ref(), |bar, update| {
+                                let words = self
+                                    .update_note
+                                    .clone()
+                                    .unwrap_or_else(|| format!("Update to {}", update.version));
+                                bar.child(
+                                    button("update", cx, |this, _, cx| this.install_update(cx))
+                                        .px_2()
+                                        .text_color(color::claude())
+                                        .child(words),
+                                )
+                            })
+                            .when_some(
+                                self.update_note.clone().filter(|_| self.update.is_none()),
+                                |bar, note| bar.child(div().text_color(color::soft()).child(note)),
+                            ),
                     ),
             )
             .child(
@@ -492,8 +509,26 @@ impl App {
                                 .child(icon("command", 16., color::soft()))
                                 .child("Commands"),
                             )
+                            .child(
+                                button("swarm", cx, |this, _, cx| {
+                                    this.toggle_menu(Menu::Swarm, cx)
+                                })
+                                .h(px(30.))
+                                .px_2()
+                                .when(self.swarm != SwarmMode::Off, |b| b.bg(color::sel()))
+                                .child(icon("robot", 16., color::soft()))
+                                .child(self.swarm.name()),
+                            )
                             .child(div().flex_1())
-                            .child(icon("circle-fill", 9., color::claude()))
+                            .child(
+                                button("agent", cx, |this, _, cx| {
+                                    this.toggle_menu(Menu::Agents, cx)
+                                })
+                                .h(px(30.))
+                                .px_2()
+                                .child(icon("circle-fill", 9., color::claude()))
+                                .child(self.agent.name()),
+                            )
                             .child(if busy_elsewhere {
                                 div()
                                     .pr_1()
@@ -519,6 +554,8 @@ impl App {
         match self.menu {
             Some(Menu::Folders) => 1,
             Some(Menu::Models) => 2,
+            Some(Menu::Agents) => 3,
+            Some(Menu::Swarm) => 4,
             _ => 0,
         }
     }
@@ -615,7 +652,7 @@ impl App {
                     div()
                         .p_2()
                         .text_color(color::faint())
-                        .child("Commands appear once Claude Code has started in a folder.")
+                        .child("Commands appear once Claude Code has started in a folder. Other CLIs list none.")
                         .into_any_element(),
                 ),
                 Menu::Folders => {
@@ -656,6 +693,49 @@ impl App {
                         .child("Open a folder…")
                         .into_any_element(),
                     );
+                }
+                Menu::Agents => {
+                    for (index, kind) in AgentKind::ALL.into_iter().enumerate() {
+                        let note = match installed(kind) {
+                            Some(_) if kind == self.agent => "in use",
+                            Some(_) => "",
+                            None => "not installed",
+                        };
+                        rows.push(
+                            row(
+                                ("agent-pick", index),
+                                cx,
+                                Box::new(move |this, _, cx| this.choose_agent(kind, cx)),
+                            )
+                            .child(div().flex_1().child(kind.name()))
+                            .child(div().text_color(color::faint()).child(note))
+                            .into_any_element(),
+                        );
+                    }
+                }
+                Menu::Swarm => {
+                    let modes = [SwarmMode::Off, SwarmMode::Auto, SwarmMode::All]
+                        .into_iter()
+                        .chain(AgentKind::ALL.map(SwarmMode::Only));
+                    for (index, mode) in modes.enumerate() {
+                        let absent = matches!(mode, SwarmMode::Only(k) if installed(k).is_none());
+                        rows.push(
+                            row(
+                                ("swarm-pick", index),
+                                cx,
+                                Box::new(move |this, _, cx| this.choose_swarm(mode, cx)),
+                            )
+                            .child(div().flex_1().child(mode.name()))
+                            .child(div().text_color(color::faint()).child(if absent {
+                                "not installed"
+                            } else if mode == self.swarm {
+                                "on"
+                            } else {
+                                ""
+                            }))
+                            .into_any_element(),
+                        );
+                    }
                 }
                 Menu::Models => {
                     let choices = std::iter::once((None, "Default model".to_owned())).chain(

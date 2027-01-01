@@ -1,20 +1,27 @@
 # MultiHarness
 
-![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/Crewtree/app/docs/media/multiharness.gif)
+![MultiHarness, the desktop app, in 30 seconds](https://raw.githubusercontent.com/kategar777/MultiHarness/app/docs/media/multiharness.gif)
 
-[Watch the video with sound (MP4)](https://github.com/kategar777/Crewtree/blob/app/docs/media/multiharness.mp4)
+[Watch the video with sound (MP4)](https://github.com/kategar777/MultiHarness/blob/app/docs/media/multiharness.mp4)
 
-A lightweight desktop app for Windows, macOS and Linux that runs coding tasks on Claude Code, Codex and Antigravity from one window. It is written in Rust. Claude Code works today; Codex and Antigravity are being added.
+A lightweight desktop app for Windows, macOS and Linux that runs coding tasks on Claude Code, Codex and Antigravity from one window. It is written in Rust.
 
 MultiHarness starts the CLI you pick, shows its output and approval requests, and tracks sessions and usage. The CLIs do the agent work and keep their own logins.
 
+## Features
+
+- **Pick your agent.** Claude Code, Codex or Antigravity. The app says if one isn't installed.
+- **Swarm Mode.** Your agent splits a message into 7 subtasks, 7 workers look into them at once without changing anything, and the agent then does the work with their reports. Workers can come from every installed CLI in turn, or from one you choose. Each message costs about nine runs of your quota.
+- **Auto.** Swarm where your chosen model leads and picks a CLI for each subtask.
+- **Updates.** The app tells you about a new release and installs it when you ask (Windows and AppImage), opens the new disk image (macOS), or links to the download (`.deb`).
+
 ## Status
 
-Early. Claude Code works: chats, live replies, approval prompts, a list of changed files and Undo. Codex, Antigravity, connectors, skills, Playwright, the test loop and the usage screen are not built yet. See [docs/plan.md](docs/plan.md).
+Early. Claude Code and Antigravity work. Codex support is new and has not yet been run with a signed-in account. Connectors, skills, Playwright, the test loop and the usage screen are not built yet. See [docs/plan.md](docs/plan.md).
 
 ## Building
 
-Needs Rust 1.89 or newer, Git, and Claude Code signed in.
+Needs Rust 1.89 or newer, Git, and at least one of Claude Code, Codex or Antigravity signed in.
 
 ```sh
 cargo run --release

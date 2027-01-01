@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -16,8 +17,11 @@ use multiharness_core::agent::{
 use multiharness_core::claude::Claude;
 use multiharness_core::git::{self, Change};
 use multiharness_core::process;
+use multiharness_core::rpc::{Antigravity, Codex};
 use multiharness_core::store::{Chat, Project, RunRecord, Store, now};
+use multiharness_core::swarm::Swarm;
 use multiharness_core::transcript::{self, Block};
+use multiharness_core::update::{self, Install, Update};
 use multiharness_core::workspace;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -35,6 +39,7 @@ pub fn open_store() -> Result<Store> {
 /// A CLI process kept for the next message, so it starts answering sooner.
 struct Live {
     generation: u64,
+    agent: AgentKind,
     /// `None` until the first message from the new-chat screen.
     chat: Option<i64>,
     project: i64,
@@ -69,6 +74,76 @@ pub enum Menu {
     Folders,
     Models,
     Commands,
+    Agents,
+    Swarm,
+}
+
+/// Which CLIs Swarm Mode starts workers with.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SwarmMode {
+    Off,
+    /// The lead agent picks a CLI for each subtask.
+    Auto,
+    /// Every CLI that is installed, taken in turn.
+    All,
+    Only(AgentKind),
+}
+
+impl SwarmMode {
+    pub fn name(self) -> String {
+        match self {
+            Self::Off => "Swarm off".to_owned(),
+            Self::Auto => "Swarm: auto".to_owned(),
+            Self::All => "Swarm: all CLIs".to_owned(),
+            Self::Only(kind) => format!("Swarm: {}", kind.name()),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::All => "all",
+            Self::Only(kind) => kind.id(),
+        }
+    }
+
+    fn from_id(id: &str) -> Self {
+        match id {
+            "auto" => Self::Auto,
+            "all" => Self::All,
+            id => AgentKind::from_id(id).map_or(Self::Off, Self::Only),
+        }
+    }
+}
+
+/// Where a CLI is installed, if it is.
+pub fn installed(kind: AgentKind) -> Option<PathBuf> {
+    process::find_program(match kind {
+        AgentKind::Antigravity => "agy",
+        kind => kind.id(),
+    })
+}
+
+fn missing(kind: AgentKind) -> String {
+    format!(
+        "{} isn't installed, or isn't on your PATH. Install it, sign in, and pick it again.",
+        kind.name()
+    )
+}
+
+/// How to start one CLI.
+fn adapter(kind: AgentKind) -> Result<Arc<dyn Adapter>> {
+    let program = installed(kind).with_context(|| missing(kind))?;
+    Ok(match kind {
+        AgentKind::Claude => Arc::new(Claude {
+            program,
+            helper: std::env::current_exe()?,
+            env: Vec::new(),
+        }),
+        AgentKind::Codex => Arc::new(Codex { program }),
+        AgentKind::Antigravity => Arc::new(Antigravity { program }),
+    })
 }
 
 pub struct App {
@@ -87,6 +162,13 @@ pub struct App {
     pub approval_mode: Approvals,
     /// `None` for the CLI's own default.
     pub model: Option<String>,
+    /// The CLI the chat on screen uses.
+    pub agent: AgentKind,
+    pub swarm: SwarmMode,
+    /// A newer release, once the check finds one.
+    pub update: Option<Update>,
+    /// What installing it is doing.
+    pub update_note: Option<String>,
     pub commands: Vec<SlashCommand>,
     pub models: Vec<Model>,
     /// Per chat: the commands and subagents it has run since the app opened.
@@ -156,6 +238,10 @@ impl App {
             generation: 0,
             approval_mode: Approvals::default(),
             model: None,
+            agent: AgentKind::Claude,
+            swarm: SwarmMode::Off,
+            update: None,
+            update_note: None,
             commands: Vec::new(),
             models: Vec::new(),
             tasks: HashMap::new(),
@@ -176,9 +262,14 @@ impl App {
         if let Ok(Some(name)) = app.store.setting("approvals") {
             app.approval_mode = Approvals::from_name(&name).unwrap_or_default();
         }
-        if let Ok(Some(model)) = app.store.setting("model") {
-            app.model = Some(model).filter(|model| !model.is_empty());
+        if let Ok(Some(id)) = app.store.setting("agent") {
+            app.agent = AgentKind::from_id(&id).unwrap_or_default();
         }
+        if let Ok(Some(id)) = app.store.setting("swarm") {
+            app.swarm = SwarmMode::from_id(&id);
+        }
+        app.load_model();
+        app.check_for_update(cx);
         app.warm(cx);
         // Keeps the elapsed times in the activity list moving.
         cx.spawn(async move |this, cx| {
@@ -261,6 +352,138 @@ impl App {
             .filter(|running| Some(running.chat) == self.current)
     }
 
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        let check = self.runtime.spawn(update::check(env!("CARGO_PKG_VERSION")));
+        cx.spawn(async move |this, cx| {
+            // Being offline or rate limited is not worth an error on screen.
+            if let Ok(Ok(found)) = check.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.update = found;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(found) = self.update.clone() else {
+            return;
+        };
+        let how = Install::current();
+        if how == Install::Manual {
+            cx.open_url(&found.page);
+            return;
+        }
+        self.update_note = Some("Downloading\u{2026}".to_owned());
+        let install = self
+            .runtime
+            .spawn(async move { update::install(&found, &how).await });
+        cx.spawn(async move |this, cx| {
+            let done = install.await;
+            let _ = this.update(cx, |this, cx| {
+                match done.map_err(anyhow::Error::from).and_then(|done| done) {
+                    Ok((note, open)) => {
+                        this.update_note = Some(note);
+                        this.update = None;
+                        if let Some(file) = open {
+                            cx.open_with_system(&file);
+                        }
+                    }
+                    Err(error) => {
+                        this.update_note = None;
+                        this.error = Some(format!("Couldn't update: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn model_setting(&self) -> String {
+        match self.agent {
+            AgentKind::Claude => "model".to_owned(),
+            kind => format!("model-{}", kind.id()),
+        }
+    }
+
+    /// Models belong to one CLI, so each keeps its own choice.
+    fn load_model(&mut self) {
+        self.model = self
+            .store
+            .setting(&self.model_setting())
+            .ok()
+            .flatten()
+            .filter(|model| !model.is_empty());
+    }
+
+    fn switch_agent(&mut self, kind: AgentKind) {
+        if self.agent != kind {
+            self.agent = kind;
+            self.commands.clear();
+            self.models.clear();
+            self.load_model();
+        }
+    }
+
+    /// Picking another CLI starts a new chat, as a chat stays with its own.
+    pub fn choose_agent(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        self.menu = None;
+        if installed(kind).is_none() {
+            self.error = Some(missing(kind));
+        } else if self.agent != kind {
+            self.error = None;
+            self.current = None;
+            self.blocks.clear();
+            self.switch_agent(kind);
+            let saved = self.store.set_setting("agent", kind.id());
+            self.report(saved);
+            self.warm(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn choose_swarm(&mut self, mode: SwarmMode, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let SwarmMode::Only(kind) = mode
+            && installed(kind).is_none()
+        {
+            self.error = Some(missing(kind));
+        } else {
+            self.swarm = mode;
+            let saved = self.store.set_setting("swarm", mode.id());
+            self.report(saved);
+            self.drop_live();
+            self.warm(cx);
+        }
+        cx.notify();
+    }
+
+    /// The chosen CLI, or a swarm led by it.
+    fn starter(&self) -> Result<Arc<dyn Adapter>> {
+        let lead = adapter(self.agent)?;
+        let kinds = match self.swarm {
+            SwarmMode::Off => return Ok(lead),
+            SwarmMode::All | SwarmMode::Auto => AgentKind::ALL.to_vec(),
+            SwarmMode::Only(kind) => vec![kind],
+        };
+        let mut workers = kinds
+            .into_iter()
+            .filter(|kind| installed(*kind).is_some())
+            .map(adapter)
+            .collect::<Result<Vec<_>>>()?;
+        if workers.is_empty() {
+            workers.push(lead.clone());
+        }
+        Ok(Arc::new(Swarm {
+            orchestrator: lead,
+            workers,
+            auto: self.swarm == SwarmMode::Auto,
+        }))
+    }
+
     pub fn new_chat(&mut self, project: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         self.current = None;
         self.blocks.clear();
@@ -296,6 +519,9 @@ impl App {
                 self.blocks = blocks;
                 self.current = Some(id);
                 self.project = self.chat().map(|chat| chat.project_id);
+                if let Some(kind) = self.chat().map(|chat| chat.agent) {
+                    self.switch_agent(kind);
+                }
                 self.scroll.scroll_to_bottom();
                 if let Some((before, after)) = self.checkpoints(id)
                     && let Some(folder) = self.project_of(self.project).map(|p| p.path.clone())
@@ -376,7 +602,7 @@ impl App {
     pub fn choose_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
         let saved = self
             .store
-            .set_setting("model", model.as_deref().unwrap_or_default());
+            .set_setting(&self.model_setting(), model.as_deref().unwrap_or_default());
         self.report(saved);
         self.model = model;
         self.menu = None;
@@ -447,6 +673,7 @@ impl App {
                 && Some(live.project) == self.project
                 && live.mode == self.approval_mode
                 && live.model == self.model
+                && live.agent == self.agent
         })
     }
 
@@ -470,9 +697,9 @@ impl App {
         let Some(project) = self.project_of(self.project).cloned() else {
             return;
         };
-        let Some(program) = process::find_program("claude") else {
+        if installed(self.agent).is_none() {
             return;
-        };
+        }
         let request = RunRequest {
             cwd: project.path,
             prompt: String::new(),
@@ -480,17 +707,10 @@ impl App {
             approvals: self.approval_mode,
             model: self.model.clone(),
         };
-        let started = std::env::current_exe()
-            .map_err(anyhow::Error::from)
-            .and_then(|helper| {
-                let _inside = self.runtime.enter();
-                Claude {
-                    program,
-                    helper,
-                    env: Vec::new(),
-                }
-                .start(request)
-            });
+        let started = self.starter().and_then(|adapter| {
+            let _inside = self.runtime.enter();
+            adapter.start(request)
+        });
         let Some(mut run) = self.report(started) else {
             return;
         };
@@ -498,6 +718,7 @@ impl App {
         let generation = self.generation;
         self.live = Some(Live {
             generation,
+            agent: self.agent,
             chat: self.current,
             project: project.id,
             mode: self.approval_mode,
@@ -525,8 +746,8 @@ impl App {
         if prompt.is_empty() || self.running.is_some() {
             return;
         }
-        if process::find_program("claude").is_none() {
-            self.error = Some("Claude Code isn't installed, or isn't on your PATH.".into());
+        if installed(self.agent).is_none() {
+            self.error = Some(missing(self.agent));
             cx.notify();
             return;
         }
@@ -553,7 +774,7 @@ impl App {
                     .chars()
                     .take(60)
                     .collect();
-                let added = self.store.add_chat(project.id, AgentKind::Claude, &title);
+                let added = self.store.add_chat(project.id, self.agent, &title);
                 let Some(id) = self.report(added) else { return };
                 self.blocks.clear();
                 self.current = Some(id);
@@ -625,7 +846,10 @@ impl App {
                 live.checkpoint = commit;
                 if live.prompts.send(prompt).is_err() {
                     self.drop_live();
-                    self.finish(failure("Claude Code stopped. Try again.".into()), cx);
+                    self.finish(
+                        failure(format!("{} stopped. Try again.", self.agent.name())),
+                        cx,
+                    );
                 }
             }
             // Without a checkpoint there is no undo, so don't run at all.
@@ -727,7 +951,7 @@ impl App {
             let why = if running.cancelled {
                 "Cancelled"
             } else {
-                "Claude Code stopped without a result"
+                "The agent stopped without a result"
             };
             self.finish(failure(why.into()), cx);
         }
